@@ -65,6 +65,8 @@ Flowinator is currently developed for **Moho Pro 14.x on Windows and macOS**.
 
 Use the same shared project root on every workstation. Flowinator stores project-relative metadata paths so Windows drive letters and macOS mount paths can resolve to the same project structure.
 
+User creation and sign-in require Python 3 with `hashlib.pbkdf2_hmac` available on each workstation. Moho must be able to run `python` on Windows or `python3` on macOS through its PATH. An existing user's password record is upgraded on their first successful sign-in. Update the Flowinator scripts on all workstations before signing in to a shared project with this version.
+
 ## Project Structure
 
 When a new production project is created, Flowinator creates a local project structure similar to:

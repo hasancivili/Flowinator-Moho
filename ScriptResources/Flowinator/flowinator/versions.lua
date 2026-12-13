@@ -91,20 +91,12 @@ local function preview_name(asset, kind, version)
 	return string.format("%s_%s_V%03d_preview.png", asset.safe_name or Paths.safe_name(asset.name), kind, version)
 end
 
-local function ps_quote(value)
-	return "'" .. tostring(value or ""):gsub("'", "''") .. "'"
-end
-
-local function shell_quote(value)
-	return "'" .. tostring(value or ""):gsub("'", "'\"'\"'") .. "'"
-end
-
 local function resize_preview(src, dst)
 	if package.config:sub(1, 1) == "\\" then
 		local script = table.concat({
 			"Add-Type -AssemblyName System.Drawing",
-			"$src=" .. ps_quote(src),
-			"$dst=" .. ps_quote(dst),
+			"$src=" .. Paths.ps_string(src),
+			"$dst=" .. Paths.ps_string(dst),
 			"$img=[System.Drawing.Image]::FromFile($src)",
 			"$maxW=160",
 			"$maxH=90",
@@ -121,38 +113,22 @@ local function resize_preview(src, dst)
 			"$bmp.Save($dst,[System.Drawing.Imaging.ImageFormat]::Png)",
 			"$bmp.Dispose()"
 		}, "; ")
-		os.execute('powershell -NoProfile -ExecutionPolicy Bypass -Command "' .. script .. '" >nul 2>nul')
+		os.execute(Paths.powershell(script) .. " >nul 2>nul")
 	elseif package.config:sub(1, 1) == "/" then
 		-- sips is included with macOS and preserves the PNG output format.
-		os.execute("sips -Z 160 " .. shell_quote(src) .. " --out " .. shell_quote(dst) .. " >/dev/null 2>/dev/null")
+		os.execute("sips -Z 160 " .. Paths.shell_quote(src) .. " --out " .. Paths.shell_quote(dst) .. " >/dev/null 2>/dev/null")
 	else
 		return false
 	end
 	return Paths.exists(dst) and Paths.file_size(dst) > 0
 end
 
-local function current_document_path(moho)
-	if moho and moho.document and moho.document.Path then
-		local ok, result = pcall(function() return moho.document:Path() end)
-		if ok then
-			return result
-		end
-		ok, result = pcall(function() return moho.document:Path(false) end)
-		if ok then
-			return result
-		end
-	end
-	return nil
-end
-
 local function save_current_document_as(moho, path)
-	if moho and moho.FileSaveAs then
-		local ok = pcall(function() moho:FileSaveAs(path) end)
-		if ok and Paths.exists(path) and Paths.file_size(path) > 0 then
-			return true
-		end
-	end
-	return false
+	if not moho or not moho.FileSaveAs then return nil, "Open the document you want to save." end
+	if Paths.exists(path) then return nil, "Version already exists: " .. path end
+	local ok, result = pcall(function() return moho:FileSaveAs(path) end)
+	if ok and result ~= false and Paths.file_size(path) > 0 then return true end
+	return nil, "Moho could not save the open document to " .. path .. (not ok and (": " .. tostring(result)) or "")
 end
 
 local function meta_path(root, path)
@@ -167,25 +143,21 @@ local function render_preview(root, asset, moho, kind, version)
 	if not moho or not moho.FileRender then
 		return nil
 	end
-	local folder = Paths.join(root, "00_Pipeline", "Metadata", "Previews")
+	local folder = Paths.join(root, "00_Pipeline", "Metadata", "Previews", Paths.relative(root, item_folder(root, asset)))
 	Paths.mkdir(folder)
-	local path = Paths.join(folder, preview_name(asset, kind or "work", version or 0))
-	local temp_path = path:gsub("%.png$", "_full.png")
-	os.remove(path)
-	os.remove(temp_path)
-	local render_path = temp_path:gsub("\\", "/")
-	local ok = pcall(function() moho:FileRender(render_path) end)
-	if ok and Paths.exists(temp_path) and Paths.file_size(temp_path) > 0 then
-		if not resize_preview(temp_path, path) then
-			Paths.copy_file(temp_path, path)
-		end
-		os.remove(temp_path)
+	local name = preview_name(asset, kind or "work", version or 0)
+	local path = Paths.temp_sibling(Paths.join(folder, (name:gsub("%.png$", "")))) .. ".png"
+	local full = Paths.temp_sibling(path) .. ".png"
+	local thumbnail = Paths.temp_sibling(path) .. ".png"
+	local ok = pcall(function() moho:FileRender((full:gsub("\\", "/"))) end)
+	local installed
+	if ok and Paths.file_size(full) > 0 then
+		local image = resize_preview(full, thumbnail) and thumbnail or full
+		installed = Paths.install_file(image, path)
 	end
-	if (not Paths.exists(path) or Paths.file_size(path) == 0) then
-		local direct_path = path:gsub("\\", "/")
-		pcall(function() moho:FileRender(direct_path) end)
-	end
-	if Paths.exists(path) and Paths.file_size(path) > 0 then
+	os.remove(full)
+	os.remove(thumbnail)
+	if installed then
 		asset.preview_path = meta_path(root, path)
 		return path
 	end
@@ -207,172 +179,209 @@ local function next_work_version(asset)
 	return highest + 1
 end
 
-function Versions.create_workfile(root, asset, moho, user, comment)
-	if #(asset.workfiles or {}) > 0 then
-		return nil, "This asset already has a workfile. Use Save Version."
+local function with_branch_write(root, asset, operation, recover)
+	if not asset then return nil, "Select a work item first." end
+	local lock_path = Paths.join(item_folder(root, asset), ".flowinator-write")
+	Paths.mkdir(item_folder(root, asset))
+	if not Paths.lock_directory(lock_path) then
+		return nil, "Could not lock the work item. Another write may be active: " .. lock_path
 	end
+	local ok, result, err = pcall(function()
+		local current, read_error
+		if asset._source_shot then
+			current, read_error = Shots.reload_branch(root, asset, recover)
+		elseif asset._source_asset then
+			current, read_error = Assets.reload_branch(root, asset, recover)
+		else
+			current = asset
+		end
+		if not current then return nil, read_error or "The work item no longer exists." end
+		local value, message = operation(current)
+		if value then
+			-- Preserve the dialog's hierarchy references. The locked reload has
+			-- separate manifest objects, which are only used for this write.
+			for key, field in pairs(current) do
+				if key ~= "_source_branch" and key ~= "_source_shot" and key ~= "_source_asset"
+					and key ~= "_source_variant" then asset[key] = field end
+			end
+			asset.live_publish = current.live_publish
+		end
+		return value, message
+	end)
+	local unlocked = Paths.unlock_directory(lock_path)
+	if not ok then return nil, tostring(result) end
+	if not unlocked then
+		local lock_error = "Could not release the work item lock: " .. lock_path
+		err = err and (err .. "\n" .. lock_error) or lock_error
+	end
+	return result, err
+end
+
+local function save_work(root, asset, moho, user, comment, requested_path, requested_version)
+	local version = requested_version or next_work_version(asset)
 	local folder = item_folder(root, asset)
-	Paths.mkdir(folder)
-	local version = next_work_version(asset)
-	local path = Paths.join(folder, version_name(asset, version))
-	return Versions.save_path(root, asset, user, comment, path, version, moho)
+	local path = requested_path or Paths.join(folder, version_name(asset, version))
+	while not requested_path and Paths.exists(path) do
+		version = version + 1
+		path = Paths.join(folder, version_name(asset, version))
+	end
+	if requested_version and Versions.workfile(asset, requested_version) then return nil, "This version is already recorded." end
+	local ok, err
+	if moho or not requested_path then
+		ok, err = save_current_document_as(moho, path)
+	else
+		ok, err = Paths.file_size(path) > 0, "Workfile was not found: " .. path
+	end
+	if not ok then return nil, err end
+	local preview_path = render_preview_for_save(root, asset, moho, "work", version)
+	asset.latest_version = version
+	asset.version_counter = version
+	asset.workfiles = asset.workfiles or {}
+	table.insert(asset.workfiles, {
+		version = version, path = meta_path(root, path), author = user or "",
+		created = os.date("%Y-%m-%d %H:%M:%S"), comment = comment or "",
+		preview_path = preview_path and meta_path(root, preview_path) or ""
+	})
+	ok, err = update_item(root, asset)
+	if not ok then return nil, "Workfile saved at " .. path .. "\nCould not record the version. " .. (err or "")
+		.. "\nRefresh and use Recover Workfiles on this work item." end
+	return path
+end
+
+function Versions.recover_workfiles(root, asset)
+	return with_branch_write(root, asset, function(current)
+		local folder = item_folder(root, current)
+		local names, err = Paths.workfile_names(folder)
+		if not names then return nil, err end
+		local known, paths = {}, {}
+		for _, entry in ipairs(current.workfiles) do
+			known[entry.version] = true
+			paths[Paths.normalize(disk_path(root, entry.path)):lower()] = true
+		end
+		local count = 0
+		for _, name in ipairs(names) do
+			local digits = name:match("_V(%d+)%.moho$")
+			local version = digits and #digits <= 9 and tonumber(digits)
+			if version and version > 0 and not known[version] and name == version_name(current, version) then
+				local path = Paths.join(folder, name)
+				if not paths[path:lower()] and Paths.file_size(path) > 0 then
+					table.insert(current.workfiles, {
+						version = version, path = meta_path(root, path), author = "", created = "",
+						comment = "Recovered from disk", preview_path = ""
+					})
+					known[version] = true
+					count = count + 1
+				end
+			end
+		end
+		if count == 0 then return nil, "No unlisted workfiles matching this work item were found." end
+		table.sort(current.workfiles, function(a, b) return a.version < b.version end)
+		current.latest_version = current.workfiles[#current.workfiles].version
+		current.version_counter = math.max(current.version_counter, current.latest_version)
+		local ok, write_error = update_item(root, current)
+		if not ok then return nil, write_error end
+		return count
+	end, asset and asset._history_text == false)
 end
 
 function Versions.save_path(root, asset, user, comment, path, version, moho)
-	local ok = true
-	if moho then
-		ok = save_current_document_as(moho, path)
-	end
-	if not ok then
-		return nil, "Moho could not save the current document to the version path."
-	end
-	local preview_path = render_preview_for_save(root, asset, moho, "work", version)
-	asset.latest_version = version
-	asset.version_counter = version
-	asset.workfiles = asset.workfiles or {}
-	table.insert(asset.workfiles, {
-		version = version,
-		path = meta_path(root, path),
-		author = user or "",
-		created = os.date("%Y-%m-%d %H:%M:%S"),
-		comment = comment or "",
-		preview_path = preview_path and meta_path(root, preview_path) or ""
-	})
-	update_item(root, asset)
-	return path
+	return with_branch_write(root, asset, function(current)
+		return save_work(root, current, moho, user, comment, path, version)
+	end)
+end
+
+function Versions.create_workfile(root, asset, moho, user, comment)
+	return with_branch_write(root, asset, function(current)
+		if #(current.workfiles or {}) > 0 then return nil, "This work item already has a workfile. Use Save New Version." end
+		return save_work(root, current, moho, user, comment)
+	end)
 end
 
 function Versions.save_new(root, asset, moho, user, comment)
-	if #(asset.workfiles or {}) == 0 then
-		return nil, "Create the first workfile before saving a new version."
-	end
-	local folder = item_folder(root, asset)
-	Paths.mkdir(folder)
-	local version = next_work_version(asset)
-	local path = Paths.join(folder, version_name(asset, version))
-	local ok = save_current_document_as(moho, path)
-	local src = nil
-	if not ok then
-		src = current_document_path(moho)
-	end
-	if src and src ~= "" and Paths.exists(src) then
-		ok = Paths.copy_file(src, path)
-	end
-	if not ok then
-		return nil, "Moho could not save the current document. Save the scene once in Moho, then try again."
-	end
-	local preview_path = render_preview_for_save(root, asset, moho, "work", version)
-	asset.latest_version = version
-	asset.version_counter = version
-	asset.workfiles = asset.workfiles or {}
-	table.insert(asset.workfiles, {
-		version = version,
-		path = meta_path(root, path),
-		author = user or "",
-		created = os.date("%Y-%m-%d %H:%M:%S"),
-		comment = comment or "",
-		preview_path = preview_path and meta_path(root, preview_path) or ""
-	})
-	update_item(root, asset)
-	return path
+	return with_branch_write(root, asset, function(current)
+		if #(current.workfiles or {}) == 0 then return nil, "Create the first workfile before saving a new version." end
+		return save_work(root, current, moho, user, comment)
+	end)
 end
 
-function Versions.publish_new_work(root, asset, moho, user)
-	local work_comment = "Published Version"
-	local work_path, err
-	if #(asset.workfiles or {}) == 0 then
-		work_path, err = Versions.create_workfile(root, asset, moho, user, work_comment)
-	else
-		work_path, err = Versions.save_new(root, asset, moho, user, work_comment)
-	end
-	if not work_path then
-		return nil, err
-	end
-
-	local work_version = asset.latest_version or 0
+local function publish_work(root, asset, source, user, comment, moho)
 	local publishes = asset.publishes or {}
-	local publish_version = #publishes + 1
-	local folder = publish_folder(root, asset)
-	Paths.mkdir(folder)
-	local publish_path = Paths.join(folder, publish_name(asset, publish_version))
-	local live_path = Paths.join(folder, live_publish_name(asset))
-	if not Paths.copy_file(work_path, publish_path) then
-		return nil, "Could not create the Publish Version from the new workfile."
-	end
-	if not Paths.copy_file(publish_path, live_path) then
-		return nil, "Could not update Live Publish."
-	end
-
-	local publish_comment = string.format("Published from V%04d", work_version)
-	asset.publishes = publishes
-	table.insert(asset.publishes, {
-		version = publish_version,
-		path = meta_path(root, publish_path),
-		author = user or "",
-		created = os.date("%Y-%m-%d %H:%M:%S"),
-		comment = publish_comment,
-		preview_path = ""
-	})
-	asset.live_publish = {
-		version = publish_version,
-		path = meta_path(root, live_path),
-		updated = os.date("%Y-%m-%d %H:%M:%S"),
-		author = user or "",
-		comment = publish_comment
-	}
-	update_item(root, asset)
-	return {
-		work_path = work_path,
-		work_version = work_version,
-		publish_path = publish_path,
-		publish_version = publish_version
-	}
-end
-
-function Versions.publish(root, asset, moho, user, comment)
-	if (asset.latest_version or 0) == 0 then
-		return nil, "Create a workfile before publishing."
-	end
-	local publishes = asset.publishes or {}
-	local version = #publishes + 1
+	local version = 1
+	for _, entry in ipairs(publishes) do version = math.max(version, (entry.version or 0) + 1) end
 	local folder = publish_folder(root, asset)
 	Paths.mkdir(folder)
 	local path = Paths.join(folder, publish_name(asset, version))
+	while Paths.exists(path) do
+		version = version + 1
+		path = Paths.join(folder, publish_name(asset, version))
+	end
 	local live_path = Paths.join(folder, live_publish_name(asset))
-	local ok = save_current_document_as(moho, path)
-	if not ok then
-		local latest = Versions.latest(asset)
-		local latest_path = latest and latest.path and disk_path(root, latest.path) or ""
-		if latest_path ~= "" and Paths.exists(latest_path) then
-			ok = Paths.copy_file(latest_path, path)
-		end
+	local ok, err
+	if moho then
+		ok, err = save_current_document_as(moho, path)
+	else
+		ok, err = Paths.copy_file(source, path, true)
 	end
-	if not ok then
-		return nil, "Moho could not publish the current document."
-	end
-	local live_ok = Paths.copy_file(path, live_path)
-	if not live_ok then
-		return nil, "Could not update Live Publish."
-	end
-	local preview_path = render_preview_for_save(root, asset, moho, "publish", version)
+	if not ok then return nil, "Could not create the Publish Version. " .. (err or "") end
+	local now = os.date("%Y-%m-%d %H:%M:%S")
+	local old_live = asset.live_publish
 	asset.publishes = publishes
-	table.insert(asset.publishes, {
-		version = version,
-		path = meta_path(root, path),
-		author = user or "",
-		created = os.date("%Y-%m-%d %H:%M:%S"),
-		comment = comment or "",
-		preview_path = preview_path and meta_path(root, preview_path) or ""
+	table.insert(publishes, {
+		version = version, path = meta_path(root, path), author = user or "",
+		created = now, comment = comment or "", preview_path = ""
 	})
-	asset.live_publish = {
-		version = version,
-		path = meta_path(root, live_path),
-		updated = os.date("%Y-%m-%d %H:%M:%S"),
-		author = user or "",
-		comment = comment or ""
-	}
-	update_item(root, asset)
-	return path
+	ok, err = update_item(root, asset)
+	if not ok then return nil, "Publish file saved at " .. path .. "\nCould not record the Publish Version. " .. (err or "") end
+
+	local backup
+	if Paths.exists(live_path) then
+		backup = Paths.temp_sibling(live_path)
+		ok, err = Paths.copy_file(live_path, backup, true)
+		if not ok then return nil, "Publish recorded at " .. path .. "\nCould not preserve the previous Live Publish. " .. (err or "") end
+	end
+	ok, err = Paths.copy_file(path, live_path)
+	if not ok then
+		local recovery = ""
+		if backup then
+			if Paths.exists(live_path) then
+				os.remove(backup)
+			elseif not Paths.install_file(backup, live_path, true) then
+				recovery = "\nPrevious Live Publish backup: " .. backup
+			end
+		end
+		return nil, "Publish recorded at " .. path .. "\nCould not update Live Publish. " .. (err or "") .. recovery
+	end
+	asset.live_publish = {version = version, path = meta_path(root, live_path), updated = now, author = user or "", comment = comment or ""}
+	ok, err = update_item(root, asset)
+	if not ok then
+		asset.live_publish = old_live
+		local restored = backup and Paths.install_file(backup, live_path) or (not backup and os.remove(live_path))
+		local recovery = not restored and ("\nCould not restore Live Publish. Recovery path: " .. (backup or live_path)) or ""
+		return nil, "Publish recorded at " .. path .. "\nCould not record the Live Publish. " .. (err or "") .. recovery
+	end
+	if backup then os.remove(backup) end
+	return path, version
+end
+
+function Versions.publish_new_work(root, asset, moho, user)
+	return with_branch_write(root, asset, function(current)
+		local work_path, err = save_work(root, current, moho, user, "Published Version")
+		if not work_path then return nil, err end
+		local work_version = current.latest_version
+		local path, version = publish_work(root, current, work_path, user, string.format("Published from V%04d", work_version))
+		if not path then return nil, "Workfile saved at " .. work_path .. "\n" .. version end
+		return {work_path = work_path, work_version = work_version, publish_path = path, publish_version = version}
+	end)
+end
+
+function Versions.publish(root, asset, moho, user, comment)
+	return with_branch_write(root, asset, function(current)
+		local latest = Versions.latest(current)
+		if not latest then return nil, "Create a workfile before publishing." end
+		local path, version_or_error = publish_work(root, current, disk_path(root, latest.path), user, comment, moho)
+		if not path then return nil, version_or_error end
+		return path
+	end)
 end
 
 function Versions.latest(asset)
@@ -420,45 +429,48 @@ function Versions.latest_publish_version(asset)
 end
 
 function Versions.set_preview(root, asset, moho, kind, version)
-	kind = kind == "publish" and "publish" or "work"
-	local entry = nil
-	if kind == "publish" then
-		entry = Versions.publish_entry(asset, version)
-	else
-		entry = Versions.workfile(asset, version)
-	end
-	if not entry then
-		return nil, "Select a version before setting a preview."
-	end
-	local preview_path = render_preview(root, asset, moho, kind, entry.version)
-	if not preview_path then
-		return nil, "Moho could not render a preview for the selected version."
-	end
-	entry.preview_path = meta_path(root, preview_path)
-	asset.preview_path = meta_path(root, preview_path)
-	update_item(root, asset)
-	return preview_path
+	return with_branch_write(root, asset, function(current)
+		local entry = kind == "publish" and Versions.publish_entry(current, version)
+			or (kind ~= "publish" and Versions.workfile(current, version))
+		if not entry then return nil, "Select a version before setting a preview." end
+		local path = render_preview(root, current, moho, kind, entry.version)
+		if not path then return nil, "Moho could not render a preview for the selected version." end
+		entry.preview_path = meta_path(root, path)
+		entry.preview_revision = Paths.relative(root, path)
+		local ok, err = update_item(root, current)
+		if not ok then return nil, "Preview saved at " .. path .. "\nCould not record it. " .. (err or "") end
+		return path
+	end)
 end
 
 function Versions.delete_workfile(root, asset, version, session)
-	if not asset or not asset.workfiles then
-		return false, "Work version was not found."
-	end
-	for index, entry in ipairs(asset.workfiles) do
-		if entry.version == version then
-			Recycle.move(root, disk_path(root, entry.path), session)
-			if entry.preview_path and entry.preview_path ~= "" then
-				Recycle.move(root, disk_path(root, entry.preview_path), session)
+	return with_branch_write(root, asset, function(current)
+		for index, entry in ipairs(current.workfiles or {}) do
+			if entry.version == version then
+				local source = disk_path(root, entry.path)
+				local moved, destination = Recycle.move(root, source, session)
+				if not moved then return nil, "Could not move workfile to Flowinator Recycle: " .. source end
+				table.remove(current.workfiles, index)
+				local latest = Versions.latest(current)
+				current.latest_version = latest and latest.version or 0
+				current.version_counter = math.max(current.version_counter or 0, version or 0)
+				local ok, err = update_item(root, current)
+				if not ok then
+					local restored = Paths.move(destination, source)
+					return nil, "Could not update the work version list. " .. (err or "")
+						.. "\nWorkfile location: " .. (restored and source or destination)
+				end
+				if entry.preview_path and entry.preview_path ~= "" then
+					local preview = disk_path(root, entry.preview_path)
+					if Paths.exists(preview) and not Recycle.move(root, preview, session) then
+						return true, "Workfile moved. Could not move its preview: " .. preview
+					end
+				end
+				return true
 			end
-			table.remove(asset.workfiles, index)
-			local latest = asset.workfiles[#asset.workfiles]
-			asset.latest_version = latest and latest.version or 0
-			asset.version_counter = math.max(asset.version_counter or 0, version or 0)
-			update_item(root, asset)
-			return true
 		end
-	end
-	return false, "Work version was not found."
+		return nil, "Work version was not found."
+	end)
 end
 
 function Versions.live_publish_entry(asset)

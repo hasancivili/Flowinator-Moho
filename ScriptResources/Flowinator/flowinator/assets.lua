@@ -50,7 +50,7 @@ end
 
 local function new_branch(work_type, work_item)
 	return {
-		id = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)),
+		id = Metadata.new_id(),
 		work_type = work_type or "Draw",
 		work_item = work_item or "Default",
 		latest_version = 0,
@@ -63,16 +63,16 @@ end
 
 local function ensure_hierarchy(asset)
 	asset.variants = asset.variants or {}
-	if #asset.variants == 0 then
+	if #asset.variants == 0 and not asset._manifest_text then
 		local old_workfiles = asset.workfiles or {}
 		local old_publishes = asset.publishes or {}
 		local latest = asset.latest_version or 0
 		table.insert(asset.variants, {
-			id = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)),
+			id = Metadata.new_id(),
 			name = "Default",
 			work_branches = {
 				{
-					id = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)),
+					id = Metadata.new_id(),
 					work_type = "Draw",
 					work_item = "Default",
 					latest_version = latest,
@@ -95,29 +95,6 @@ function Assets.default_work_types()
 	return default_work_types
 end
 
-function Assets.load(root)
-	return Metadata.read(assets_path(root), {assets = {}})
-end
-
-function Assets.save(root, data)
-	return Metadata.write(assets_path(root), data)
-end
-
-function Assets.list(root)
-	local data = Assets.load(root)
-	local changed = false
-	for _, asset in ipairs(data.assets or {}) do
-		if not asset.variants or #asset.variants == 0 then
-			ensure_hierarchy(asset)
-			changed = true
-		end
-	end
-	if changed then
-		Assets.save(root, data)
-	end
-	return data.assets
-end
-
 function Assets.load_custom_types(root)
 	return Metadata.read(asset_types_path(root), {types = {}})
 end
@@ -130,7 +107,8 @@ function Assets.add_type(root, type_name)
 	if not type_name or type_name == "" then
 		return false, "Type Name is required."
 	end
-	local data = Assets.load_custom_types(root)
+	local data, err = Assets.load_custom_types(root)
+	if err then return false, err end
 	data.types = data.types or {}
 	data.deleted_defaults = data.deleted_defaults or {}
 	local restored_default = false
@@ -151,56 +129,10 @@ function Assets.add_type(root, type_name)
 	if not restored_default then
 		table.insert(data.types, type_name)
 	end
-	Assets.save_custom_types(root, data)
-	return true
+	return Assets.save_custom_types(root, data)
 end
 
-function Assets.delete_type(root, type_name, session)
-	if not type_name or type_name == "" then
-		return false, "Select an asset type first."
-	end
-	local data = Assets.load(root)
-	local kept_assets = {}
-	local deleted_count = 0
-	for _, asset in ipairs(data.assets or {}) do
-		if asset.type == type_name then
-			deleted_count = deleted_count + 1
-		else
-			table.insert(kept_assets, asset)
-		end
-	end
-	if deleted_count > 0 then
-		Recycle.move(root, Paths.join(root, "01_Assets", Assets.type_dir(type_name)), session)
-	end
-	data.assets = kept_assets
-	Assets.save(root, data)
-
-	local custom = Assets.load_custom_types(root)
-	local kept_types = {}
-	for _, existing in ipairs(custom.types or {}) do
-		if existing ~= type_name then
-			table.insert(kept_types, existing)
-		end
-	end
-	custom.types = kept_types
-	custom.deleted_defaults = custom.deleted_defaults or {}
-	if type_dirs[type_name] then
-		local found = false
-		for _, deleted in ipairs(custom.deleted_defaults) do
-			if deleted == type_name then
-				found = true
-				break
-			end
-		end
-		if not found then
-			table.insert(custom.deleted_defaults, type_name)
-		end
-	end
-	Assets.save_custom_types(root, custom)
-	return true, deleted_count
-end
-
-function Assets.types(root)
+function Assets.types(root, assets)
 	local custom = Assets.load_custom_types(root)
 	local deleted_defaults = {}
 	for _, type_name in ipairs(custom.deleted_defaults or {}) do
@@ -220,7 +152,7 @@ function Assets.types(root)
 			table.insert(out, type_name)
 		end
 	end
-	for _, asset in ipairs(Assets.list(root)) do
+	for _, asset in ipairs(assets or Assets.list(root)) do
 		if asset.type and asset.type ~= "" and not seen[asset.type] then
 			seen[asset.type] = true
 			table.insert(out, asset.type)
@@ -251,7 +183,7 @@ local function build_asset(name, asset_type, owner, description, work_types)
 		table.insert(branches, new_branch("Draw", "Default"))
 	end
 	local asset = {
-		id = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)),
+		id = Metadata.new_id(),
 		name = name,
 		safe_name = safe,
 		type = asset_type,
@@ -264,7 +196,7 @@ local function build_asset(name, asset_type, owner, description, work_types)
 		publishes = {},
 		variants = {
 			{
-				id = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)),
+				id = Metadata.new_id(),
 				name = "Default",
 				work_branches = branches
 			}
@@ -273,20 +205,22 @@ local function build_asset(name, asset_type, owner, description, work_types)
 	return asset
 end
 
-function Assets.create(root, name, asset_type, owner, description, work_types)
-	local data = Assets.load(root)
-	local asset = build_asset(name, asset_type, owner, description, work_types)
-	table.insert(data.assets, asset)
-	Assets.save(root, data)
-	return asset
+-- Per-item metadata storage. The old assets.json remains readable only as a
+-- one-time migration source; normal work never rewrites a project-wide list.
+local function metadata_root(root)
+	return Paths.join(root, "00_Pipeline", "Metadata", "Assets")
 end
 
-function Assets.create_cached(root, assets, name, asset_type, owner, description, work_types)
-	assets = assets or {}
-	local asset = build_asset(name, asset_type, owner, description, work_types)
-	table.insert(assets, asset)
-	Assets.save(root, {assets = assets})
-	return asset
+local function asset_metadata_folder(root, asset)
+	return Paths.join(metadata_root(root), Assets.type_dir(asset.type), asset.safe_name or Paths.safe_name(asset.name))
+end
+
+local function manifest_path(root, asset)
+	return Paths.join(asset_metadata_folder(root, asset), "asset.json")
+end
+
+local function branch_metadata_path(root, asset, variant, branch)
+	return Paths.join(asset_metadata_folder(root, asset), Paths.safe_name(variant.name or "Default"), Paths.safe_name(branch.work_type), Paths.safe_name(branch.work_item or "Default") .. ".json")
 end
 
 local function stored_asset(root, id)
@@ -297,23 +231,16 @@ local function stored_asset(root, id)
 	return data, nil, nil
 end
 
-function Assets.delete(root, id, session)
-	local data, asset, index = stored_asset(root, id)
-	if not asset then return false, "Asset was not found." end
-	Recycle.move(root, asset_base_folder(root, asset), session)
-	table.remove(data.assets, index)
-	return Assets.save(root, data)
-end
-
 function Assets.delete_variant(root, id, variant_id, session)
 	local data, asset = stored_asset(root, id)
 	if not asset then return false, "Asset was not found." end
 	ensure_hierarchy(asset)
 	for index, variant in ipairs(asset.variants or {}) do
 		if variant.id == variant_id then
-			Recycle.move(root, variant_folder(root, asset, variant), session)
 			table.remove(asset.variants, index)
-			return Assets.save(root, data)
+			local metadata = Paths.join(asset_metadata_folder(root, asset), Paths.safe_name(variant.name))
+			return Recycle.with_metadata(root, variant_folder(root, asset, variant), metadata, session,
+				function() return Assets.update(root, asset) end)
 		end
 	end
 	return false, "Variant was not found."
@@ -330,9 +257,10 @@ function Assets.delete_work_type(root, id, variant_id, work_type, session)
 				if branch.work_type == work_type then removed = true else table.insert(kept, branch) end
 			end
 			if not removed then return false, "Work Type was not found." end
-			Recycle.move(root, Paths.join(variant_folder(root, asset, variant), Paths.safe_name(work_type)), session)
 			variant.work_branches = kept
-			return Assets.save(root, data)
+			local folder = Paths.join(variant_folder(root, asset, variant), Paths.safe_name(work_type))
+			local metadata = Paths.join(asset_metadata_folder(root, asset), Paths.safe_name(variant.name), Paths.safe_name(work_type))
+			return Recycle.with_metadata(root, folder, metadata, session, function() return Assets.update(root, asset) end)
 		end
 	end
 	return false, "Variant was not found."
@@ -346,9 +274,10 @@ function Assets.delete_work_item(root, id, variant_id, branch_id, session)
 		if variant.id == variant_id then
 			for index, branch in ipairs(variant.work_branches or {}) do
 				if branch.id == branch_id then
-					Recycle.move(root, Paths.join(variant_folder(root, asset, variant), Paths.safe_name(branch.work_type), Paths.safe_name(branch.work_item or "Default")), session)
+					local folder = Paths.join(variant_folder(root, asset, variant), Paths.safe_name(branch.work_type), Paths.safe_name(branch.work_item or "Default"))
 					table.remove(variant.work_branches, index)
-					return Assets.save(root, data)
+					return Recycle.with_metadata(root, folder, branch_metadata_path(root, asset, variant, branch), session,
+						function() return Assets.update(root, asset) end)
 				end
 			end
 		end
@@ -376,32 +305,6 @@ function Assets.branch(variant, branch_id)
 	return variant.work_branches and variant.work_branches[1] or nil
 end
 
-function Assets.branch_item(asset, variant, branch)
-	if not asset or not variant or not branch then return nil end
-	return {
-		id = asset.id,
-		kind = "asset",
-		name = asset.name,
-		safe_name = asset.safe_name,
-		type = asset.type,
-		owner = asset.owner,
-		created = asset.created,
-		description = asset.description,
-		variant = variant.name,
-		work_type = branch.work_type,
-		work_item = branch.work_item,
-		latest_version = branch.latest_version or 0,
-		version_counter = branch.version_counter or branch.latest_version or 0,
-		workfiles = branch.workfiles or {},
-		publishes = branch.publishes or {},
-		live_publish = branch.live_publish,
-		preview_path = branch.preview_path or asset.preview_path or "",
-		_source_asset = asset,
-		_source_variant = variant,
-		_source_branch = branch
-	}
-end
-
 function Assets.sync_branch_item(item)
 	local branch = item and item._source_branch
 	local asset = item and item._source_asset
@@ -421,6 +324,13 @@ function Assets.sync_branch_item(item)
 		asset.live_publish = item.live_publish or asset.live_publish
 	end
 	return asset
+end
+
+local function append_item(root, asset, list, item)
+	table.insert(list, item)
+	local ok, err = Assets.update(root, asset)
+	if not ok then table.remove(list); return false, err end
+	return true, item
 end
 
 function Assets.add_variant(root, asset, name)
@@ -448,12 +358,11 @@ function Assets.add_variant(root, asset, name)
 		end
 	end
 	local variant = {
-		id = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)),
+		id = Metadata.new_id(),
 		name = name,
 		work_branches = branches
 	}
-	table.insert(asset.variants, variant)
-	return Assets.update(root, asset), variant
+	return append_item(root, asset, asset.variants, variant)
 end
 
 function Assets.add_work_type(root, asset, variant, work_type)
@@ -465,8 +374,7 @@ function Assets.add_work_type(root, asset, variant, work_type)
 		end
 	end
 	local branch = new_branch(work_type, "Default")
-	table.insert(variant.work_branches, branch)
-	return Assets.update(root, asset), branch
+	return append_item(root, asset, variant.work_branches, branch)
 end
 
 function Assets.add_work_item(root, asset, variant, work_type, work_item)
@@ -478,26 +386,7 @@ function Assets.add_work_item(root, asset, variant, work_type, work_item)
 		end
 	end
 	local branch = new_branch(work_type, work_item)
-	table.insert(variant.work_branches, branch)
-	return Assets.update(root, asset), branch
-end
-
--- Per-item metadata storage. The old assets.json remains readable only as a
--- one-time migration source; normal work never rewrites a project-wide list.
-local function metadata_root(root)
-	return Paths.join(root, "00_Pipeline", "Metadata", "Assets")
-end
-
-local function asset_metadata_folder(root, asset)
-	return Paths.join(metadata_root(root), Assets.type_dir(asset.type), asset.safe_name or Paths.safe_name(asset.name))
-end
-
-local function manifest_path(root, asset)
-	return Paths.join(asset_metadata_folder(root, asset), "asset.json")
-end
-
-local function branch_metadata_path(root, asset, variant, branch)
-	return Paths.join(asset_metadata_folder(root, asset), Paths.safe_name(variant.name or "Default"), Paths.safe_name(branch.work_type), Paths.safe_name(branch.work_item or "Default") .. ".json")
+	return append_item(root, asset, variant.work_branches, branch)
 end
 
 local function type_index_path(root, asset_type)
@@ -522,10 +411,6 @@ local function branch_record(branch)
 	}
 end
 
-local function write_branch(root, asset, variant, branch)
-	return Metadata.write(branch_metadata_path(root, asset, variant, branch), branch_record(branch))
-end
-
 local function manifest_record(asset)
 	local variants = {}
 	for _, variant in ipairs(asset.variants or {}) do
@@ -548,45 +433,69 @@ end
 
 local function save_index_entry(root, asset)
 	local path = type_index_path(root, asset.type)
-	local data = Metadata.read(path, {assets = {}})
+	local data, err, _, text = Metadata.read(path, {assets = {}})
+	if err then return false, err end
 	data.assets = data.assets or {}
 	local replaced = false
 	for i, entry in ipairs(data.assets) do
 		if entry.id == asset.id then data.assets[i] = index_entry(asset); replaced = true; break end
 	end
 	if not replaced then table.insert(data.assets, index_entry(asset)) end
-	return Metadata.write(path, data)
+	return Metadata.write_snapshot(path, data, text or false)
 end
 
 local function remove_index_entry(root, asset)
 	local path = type_index_path(root, asset.type)
-	local data = Metadata.read(path, {assets = {}})
+	local data, err, _, text = Metadata.read(path, {assets = {}})
+	if err then return false, err end
 	local kept = {}
 	for _, entry in ipairs(data.assets or {}) do
 		if entry.id ~= asset.id then table.insert(kept, entry) end
 	end
 	data.assets = kept
-	return Metadata.write(path, data)
+	return Metadata.write_snapshot(path, data, text or false)
 end
 
-local function persist_asset(root, asset)
+local function persist_asset(root, asset, migrating)
 	ensure_hierarchy(asset)
-	local ok = Metadata.write(manifest_path(root, asset), manifest_record(asset))
+	local path = manifest_path(root, asset)
+	local ok, err
+	local existing
+	if migrating then
+		existing, err = Metadata.read(path)
+		if err then return false, err end
+		if existing and existing.id ~= asset.id then return false, "Manifest path belongs to a different record: " .. path end
+	end
+	local seen = {}
 	for _, variant in ipairs(asset.variants or {}) do
 		for _, branch in ipairs(variant.work_branches or {}) do
-			local path = branch_metadata_path(root, asset, variant, branch)
-			if branch.workfiles ~= nil or branch.publishes ~= nil or not Paths.exists(path) then
-				ok = write_branch(root, asset, variant, branch) and ok
+			local history = branch_metadata_path(root, asset, variant, branch)
+			local key = history:lower()
+			if seen[key] then return false, "Duplicate work item path: " .. history end
+			seen[key] = true
+			if migrating or branch.workfiles or branch.publishes then
+				ok, err = Metadata.ensure_branch(history, branch_record(branch))
+				if not ok then return false, err end
 			end
 		end
 	end
-	return save_index_entry(root, asset) and ok
+	local editing = asset._manifest_text ~= nil
+	if not existing then
+		ok, err = Metadata.write_manifest(path, manifest_record(asset), asset)
+		if not ok then return false, err end
+	end
+	if editing and not migrating then return true end
+	return save_index_entry(root, asset)
 end
 
 local function read_asset(root, entry)
 	local path = Paths.join(metadata_root(root), Assets.type_dir(entry.type), entry.safe_name or Paths.safe_name(entry.name), "asset.json")
-	local asset = Metadata.read(path, nil)
-	if not asset then return nil end
+	local asset, err, _, text = Metadata.read(path)
+	if not asset then return nil, err or "Missing asset manifest: " .. path end
+	if not asset.id or asset.id ~= entry.id or type(asset.variants) ~= "table" then
+		return nil, "Invalid or mismatched asset manifest: " .. path
+	end
+	asset._manifest_text = text
 	asset.safe_name = asset.safe_name or Paths.safe_name(asset.name)
 	asset.type = asset.type or entry.type
 	ensure_hierarchy(asset)
@@ -594,113 +503,144 @@ local function read_asset(root, entry)
 end
 
 local function ensure_migrated(root)
-	if Paths.exists(migration_path(root)) or not Paths.exists(assets_path(root)) then return end
-	local legacy = Metadata.read(assets_path(root), {assets = {}})
-	local custom = Assets.load_custom_types(root)
-	custom.types = custom.types or {}
-	local known = {}
-	for _, name in ipairs(default_types) do known[name] = true end
-	for _, name in ipairs(custom.types) do known[name] = true end
-	for _, asset in ipairs(legacy.assets or {}) do
-		if asset.type and not known[asset.type] then table.insert(custom.types, asset.type); known[asset.type] = true end
-		persist_asset(root, asset)
-	end
-	Assets.save_custom_types(root, custom)
-	Metadata.write(migration_path(root), {source = "assets.json", migrated = os.date("%Y-%m-%d %H:%M:%S")})
+	return Metadata.migrate(migration_path(root), assets_path(root), function(legacy)
+		local custom, err = Assets.load_custom_types(root)
+		if err then return false, err end
+		custom.types = custom.types or {}
+		local known = {}
+		for _, name in ipairs(default_types) do known[name] = true end
+		for _, name in ipairs(custom.types) do known[name] = true end
+		for _, asset in ipairs(legacy.assets or {}) do
+			if asset.type and not known[asset.type] then
+				table.insert(custom.types, asset.type)
+				known[asset.type] = true
+			end
+			local ok, save_error = persist_asset(root, asset, true)
+			if not ok then return false, save_error end
+		end
+		return Assets.save_custom_types(root, custom)
+	end)
 end
 
 function Assets.load(root)
-	ensure_migrated(root)
+	local ok, err = ensure_migrated(root)
 	local data = {assets = {}}
+	if not ok then return data, err end
 	local seen = {}
 	local candidates = {"Character", "Prop", "Environment"}
-	local custom = Assets.load_custom_types(root)
+	local custom, custom_error = Assets.load_custom_types(root)
+	if custom_error then return data, custom_error end
 	for _, name in ipairs(custom.types or {}) do table.insert(candidates, name) end
 	for _, asset_type in ipairs(candidates) do
 		if not seen[asset_type] then
 			seen[asset_type] = true
-			for _, entry in ipairs((Metadata.read(type_index_path(root, asset_type), {assets = {}}).assets or {})) do
-				local asset = read_asset(root, entry)
-				if asset then table.insert(data.assets, asset) end
+			local index, index_error = Metadata.read(type_index_path(root, asset_type), {assets = {}})
+			err = err or index_error
+			for _, entry in ipairs(index.assets or {}) do
+				local asset, manifest_error = read_asset(root, entry)
+				if asset then
+					table.insert(data.assets, asset)
+				else
+					err = err or manifest_error
+				end
 			end
 		end
 	end
-	return data
+	return data, err
 end
 
 function Assets.save(root, data)
-	for _, asset in ipairs((data and data.assets) or {}) do persist_asset(root, asset) end
+	for _, asset in ipairs((data and data.assets) or {}) do
+		local ok, err = persist_asset(root, asset)
+		if not ok then return false, err end
+	end
 	return true
 end
 
 function Assets.list(root)
-	return Assets.load(root).assets
+	local data, err = Assets.load(root)
+	return data.assets, err
 end
 
 function Assets.create(root, name, asset_type, owner, description, work_types)
 	local asset = build_asset(name, asset_type, owner, description, work_types)
-	persist_asset(root, asset)
+	local migrated, err = ensure_migrated(root)
+	if not migrated then return nil, err end
+	local ok
+	ok, err = persist_asset(root, asset)
+	if not ok then return nil, err end
 	return asset
 end
 
 function Assets.create_cached(root, assets, name, asset_type, owner, description, work_types)
-	local asset = Assets.create(root, name, asset_type, owner, description, work_types)
+	local asset, err = Assets.create(root, name, asset_type, owner, description, work_types)
+	if not asset then return nil, err end
 	if assets then table.insert(assets, asset) end
 	return asset
 end
 
-function Assets.branch_item(root, asset, variant, branch)
+function Assets.branch_item(root, asset, variant, branch, recover)
 	if not branch then branch, variant, asset, root = variant, asset, root, nil end
 	if not asset or not variant or not branch then return nil end
-	local stored = root and Metadata.read(branch_metadata_path(root, asset, variant, branch), {}) or {}
-	branch.latest_version = stored.latest_version or branch.latest_version or 0
-	branch.version_counter = stored.version_counter or branch.version_counter or branch.latest_version or 0
-	branch.workfiles = stored.workfiles or branch.workfiles or {}
-	branch.publishes = stored.publishes or branch.publishes or {}
-	branch.live_publish = stored.live_publish or branch.live_publish
-	branch.preview_path = stored.preview_path or branch.preview_path or ""
+	local stored, err, history
+	if root then
+		stored, err, history = Metadata.read_branch(branch_metadata_path(root, asset, variant, branch), branch, recover)
+		if err then return nil, err end
+	end
+	stored = stored or branch
 	return {
 		id = asset.id, kind = "asset", name = asset.name, safe_name = asset.safe_name, type = asset.type,
 		owner = asset.owner, created = asset.created, description = asset.description, variant = variant.name,
-		work_type = branch.work_type, work_item = branch.work_item, latest_version = branch.latest_version,
-		version_counter = branch.version_counter, workfiles = branch.workfiles, publishes = branch.publishes,
-		live_publish = branch.live_publish, preview_path = branch.preview_path or "",
-		_source_asset = asset, _source_variant = variant, _source_branch = branch
+		work_type = branch.work_type, work_item = branch.work_item, latest_version = stored.latest_version or 0,
+		version_counter = stored.version_counter or stored.latest_version or 0, workfiles = stored.workfiles or {},
+		publishes = stored.publishes or {}, live_publish = stored.live_publish, preview_path = stored.preview_path or "",
+		_source_asset = asset, _source_variant = variant, _source_branch = branch, _history_text = history
 	}
+end
+
+function Assets.reload_branch(root, item, recover)
+	local asset, err = read_asset(root, item._source_asset)
+	if not asset then return nil, err end
+	for _, variant in ipairs(asset.variants or {}) do
+		if variant.id == item._source_variant.id then
+			for _, branch in ipairs(variant.work_branches or {}) do
+				if branch.id == item._source_branch.id then return Assets.branch_item(root, asset, variant, branch, recover) end
+			end
+		end
+	end
+	return nil, "The selected asset work item was removed."
 end
 
 function Assets.update(root, updated)
 	if updated and updated._source_branch then
-		local branch = updated._source_branch
-		branch.latest_version = updated.latest_version or 0
-		branch.version_counter = updated.version_counter or branch.version_counter or 0
-		branch.workfiles = updated.workfiles or {}
-		branch.publishes = updated.publishes or {}
-		branch.live_publish = updated.live_publish
-		branch.preview_path = updated.preview_path or ""
-		return write_branch(root, updated._source_asset, updated._source_variant, branch)
+		local branch = branch_record(updated)
+		branch.id = updated._source_branch.id
+		local path = branch_metadata_path(root, updated._source_asset, updated._source_variant, branch)
+		return Metadata.write_branch(path, branch, updated)
 	end
-	return updated and persist_asset(root, updated) or false
+	if updated then return persist_asset(root, updated) end
+	return false, "No asset metadata to save."
 end
 
 function Assets.delete(root, id, session)
 	local asset = Assets.find(root, id)
 	if not asset then return false, "Asset was not found." end
-	Recycle.move(root, asset_base_folder(root, asset), session)
-	Recycle.move(root, asset_metadata_folder(root, asset), session)
-	return remove_index_entry(root, asset)
+	return Recycle.with_metadata(root, asset_base_folder(root, asset), asset_metadata_folder(root, asset), session,
+		function() return remove_index_entry(root, asset) end)
 end
 
 function Assets.delete_type(root, type_name, session)
 	if not type_name or type_name == "" then return false, "Select an asset type first." end
 	local removed = 0
-	local index = Metadata.read(type_index_path(root, type_name), {assets = {}})
+	local index, err = Metadata.read(type_index_path(root, type_name), {assets = {}})
+	if err then return false, err end
+	local custom, custom_error = Assets.load_custom_types(root)
+	if custom_error then return false, custom_error end
 	for _, entry in ipairs(index.assets or {}) do
 		local asset = read_asset(root, entry)
 		if asset then Recycle.move(root, asset_base_folder(root, asset), session); removed = removed + 1 end
 	end
 	Recycle.move(root, Paths.join(metadata_root(root), Assets.type_dir(type_name)), session)
-	local custom = Assets.load_custom_types(root)
 	local kept = {}
 	for _, name in ipairs(custom.types or {}) do if name ~= type_name then table.insert(kept, name) end end
 	custom.types = kept
@@ -710,7 +650,8 @@ function Assets.delete_type(root, type_name, session)
 		for _, name in ipairs(custom.deleted_defaults) do if name == type_name then exists = true end end
 		if not exists then table.insert(custom.deleted_defaults, type_name) end
 	end
-	Assets.save_custom_types(root, custom)
+	local saved, save_error = Assets.save_custom_types(root, custom)
+	if not saved then return false, save_error end
 	return true, removed
 end
 

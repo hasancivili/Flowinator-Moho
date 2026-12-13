@@ -28,7 +28,7 @@ end
 
 local function new_branch(work_type, work_item)
 	return {
-		id = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)),
+		id = Metadata.new_id(),
 		work_type = work_type or "Animation",
 		work_item = work_item or "Default",
 		latest_version = 0,
@@ -41,9 +41,9 @@ end
 
 local function ensure_hierarchy(shot)
 	shot.work_branches = shot.work_branches or {}
-	if #shot.work_branches == 0 then
+	if #shot.work_branches == 0 and not shot._manifest_text then
 		table.insert(shot.work_branches, {
-			id = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)),
+			id = Metadata.new_id(),
 			work_type = "Animation",
 			work_item = "Default",
 			latest_version = shot.latest_version or 0,
@@ -60,84 +60,6 @@ function Shots.default_work_types()
 	return default_work_types
 end
 
-function Shots.load(root)
-	return Metadata.read(shots_path(root), {shots = {}})
-end
-
-function Shots.save(root, data)
-	return Metadata.write(shots_path(root), data)
-end
-
-function Shots.list(root)
-	local data = Shots.load(root)
-	local changed = false
-	for _, shot in ipairs(data.shots or {}) do
-		if not shot.work_branches or #shot.work_branches == 0 then
-			ensure_hierarchy(shot)
-			changed = true
-		end
-	end
-	if changed then
-		Shots.save(root, data)
-	end
-	return data.shots
-end
-
-function Shots.sequences(root, use_episodes)
-	local data = Shots.load(root)
-	local out = {}
-	local seen = {}
-	if use_episodes then
-		for _, episode in ipairs(data.episodes or {}) do
-			local name = episode.name or ""
-			if name ~= "" and not seen[name .. "|"] then
-				seen[name .. "|"] = true
-				table.insert(out, {episode = name, sequence = ""})
-			end
-		end
-	end
-	for _, seq in ipairs(data.sequences or {}) do
-		local key = (use_episodes and (seq.episode or "") or "") .. "|" .. (seq.sequence or "")
-		if seq.sequence and seq.sequence ~= "" and not seen[key] then
-			seen[key] = true
-			table.insert(out, {episode = seq.episode or "", sequence = seq.sequence})
-		end
-	end
-	for _, shot in ipairs(data.shots or {}) do
-		local key = (use_episodes and (shot.episode or "") or "") .. "|" .. (shot.sequence or "")
-		if shot.sequence and shot.sequence ~= "" and not seen[key] then
-			seen[key] = true
-			table.insert(out, {episode = shot.episode or "", sequence = shot.sequence})
-		end
-	end
-	return out
-end
-
-function Shots.add_episode(root, name)
-	if not name or name == "" then return false, "Episode is required." end
-	local data = Shots.load(root)
-	data.episodes = data.episodes or {}
-	for _, episode in ipairs(data.episodes) do
-		if episode.name == name then return false, "Episode already exists." end
-	end
-	table.insert(data.episodes, {name = name, created = os.date("%Y-%m-%d %H:%M:%S")})
-	return Shots.save(root, data)
-end
-
-function Shots.add_sequence(root, episode, sequence)
-	if not sequence or sequence == "" then return false, "Sequence is required." end
-	local data = Shots.load(root)
-	data.sequences = data.sequences or {}
-	for _, seq in ipairs(data.sequences) do
-		if (seq.episode or "") == (episode or "") and seq.sequence == sequence then
-			return false, "Sequence already exists."
-		end
-	end
-	table.insert(data.sequences, {episode = episode or "", sequence = sequence, created = os.date("%Y-%m-%d %H:%M:%S")})
-	Shots.save(root, data)
-	return true
-end
-
 local function build_shot(name, owner, description, work_types, episode, sequence)
 	local safe = Paths.safe_name(name)
 	work_types = work_types or default_work_types
@@ -151,7 +73,7 @@ local function build_shot(name, owner, description, work_types, episode, sequenc
 		table.insert(branches, new_branch("Animation", "Default"))
 	end
 	local shot = {
-		id = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)),
+		id = Metadata.new_id(),
 		kind = "shot",
 		name = name,
 		safe_name = safe,
@@ -170,49 +92,31 @@ local function build_shot(name, owner, description, work_types, episode, sequenc
 	return shot
 end
 
-function Shots.create(root, name, owner, description, work_types, episode, sequence)
-	local data = Shots.load(root)
-	local shot = build_shot(name, owner, description, work_types, episode, sequence)
-	table.insert(data.shots, shot)
-	Shots.save(root, data)
-	return shot
+-- Shot manifests keep hierarchy only. Each work item owns its own small
+-- metadata file, containing its work and publish version history.
+local function metadata_root(root)
+	return Paths.join(root, "00_Pipeline", "Metadata", "Shots")
 end
 
-function Shots.create_cached(root, shots, name, owner, description, work_types, episode, sequence)
-	local data = Shots.load(root)
-	data.shots = shots or data.shots or {}
-	local shot = build_shot(name, owner, description, work_types, episode, sequence)
-	table.insert(data.shots, shot)
-	Shots.save(root, data)
-	return shot
+local function episode_folder(shot)
+	return Paths.safe_name((shot.episode and shot.episode ~= "") and shot.episode or "Default")
 end
 
-function Shots.add_sequence_with_shots(root, episode, sequence, shot_count, work_types, owner)
-	if not sequence or sequence == "" then return false, "Sequence is required." end
-	shot_count = math.floor(tonumber(shot_count) or 0)
-	if shot_count < 1 then return false, "Shot Count must be at least 1." end
-	local data = Shots.load(root)
-	data.sequences = data.sequences or {}
-	for _, entry in ipairs(data.sequences) do
-		if (entry.episode or "") == (episode or "") and entry.sequence == sequence then
-			return false, "Sequence already exists."
-		end
-	end
-	table.insert(data.sequences, {episode = episode or "", sequence = sequence, created = os.date("%Y-%m-%d %H:%M:%S")})
-	local created = {}
-	for index = 1, shot_count do
-		local name = "SH0" .. tostring(index * 10)
-		local shot = build_shot(name, owner, "", work_types or {"Layout"}, episode, sequence)
-		shot.variant = "Default"
-		table.insert(data.shots, shot)
-		table.insert(created, shot)
-	end
-	Shots.save(root, data)
-	return true, created
+local function shot_metadata_folder(root, shot)
+	return Paths.join(metadata_root(root), episode_folder(shot), Paths.safe_name(shot.sequence or "Sequence"), shot.safe_name or Paths.safe_name(shot.name))
+end
+
+local function manifest_path(root, shot)
+	return Paths.join(shot_metadata_folder(root, shot), "shot.json")
+end
+
+local function branch_metadata_path(root, shot, branch)
+	return Paths.join(shot_metadata_folder(root, shot), Paths.safe_name(branch.work_type), Paths.safe_name(branch.work_item or "Default") .. ".json")
 end
 
 local function stored_shot(root, id)
-	local data = Shots.load(root)
+	local data, err = Shots.load(root)
+	if err then return nil, nil, nil, err end
 	for index, shot in ipairs(data.shots or {}) do
 		if shot.id == id then return data, shot, index end
 	end
@@ -220,16 +124,17 @@ local function stored_shot(root, id)
 end
 
 function Shots.delete(root, id, session)
-	local data, shot, index = stored_shot(root, id)
-	if not shot then return false, "Shot was not found." end
-	Recycle.move(root, shot_base_folder(root, shot), session)
+	local data, shot, index, err = stored_shot(root, id)
+	if not shot then return false, err or "Shot was not found." end
 	table.remove(data.shots, index)
-	return Shots.save(root, data)
+	return Recycle.with_metadata(root, shot_base_folder(root, shot), shot_metadata_folder(root, shot), session,
+		function() return Shots.save(root, data, true) end)
 end
 
 function Shots.delete_sequence(root, episode, sequence, session)
 	if not sequence or sequence == "" then return false, "Sequence was not found." end
-	local data = Shots.load(root)
+	local data, err = Shots.load(root)
+	if err then return false, err end
 	local kept, removed = {}, 0
 	for _, shot in ipairs(data.shots or {}) do
 		if (shot.episode or "") == (episode or "") and (shot.sequence or "") == sequence then
@@ -245,15 +150,19 @@ function Shots.delete_sequence(root, episode, sequence, session)
 		end
 	end
 	local folder = episode and episode ~= "" and Paths.join(root, "02_Scenes", Paths.safe_name(episode), Paths.safe_name(sequence)) or Paths.join(root, "02_Scenes", Paths.safe_name(sequence))
-	Recycle.move(root, folder, session)
 	data.shots = kept
 	data.sequences = sequence_kept
-	return Shots.save(root, data), removed
+	local metadata = Paths.join(metadata_root(root), episode_folder({episode = episode}), Paths.safe_name(sequence))
+	local ok, save_error = Recycle.with_metadata(root, folder, metadata, session,
+		function() return Shots.save(root, data, true) end)
+	if not ok then return false, save_error end
+	return true, removed
 end
 
 function Shots.delete_episode(root, episode, session)
 	if not episode or episode == "" then return false, "Episode was not found." end
-	local data = Shots.load(root)
+	local data, err = Shots.load(root)
+	if err then return false, err end
 	local kept_shots, kept_sequences, kept_episodes = {}, {}, {}
 	local removed = 0
 	for _, shot in ipairs(data.shots or {}) do
@@ -273,36 +182,42 @@ function Shots.delete_episode(root, episode, session)
 			table.insert(kept_episodes, entry)
 		end
 	end
-	Recycle.move(root, Paths.join(root, "02_Scenes", Paths.safe_name(episode)), session)
 	data.shots = kept_shots
 	data.sequences = kept_sequences
 	data.episodes = kept_episodes
-	return Shots.save(root, data), removed
+	local folder = Paths.join(root, "02_Scenes", Paths.safe_name(episode))
+	local metadata = Paths.join(metadata_root(root), Paths.safe_name(episode))
+	local ok, save_error = Recycle.with_metadata(root, folder, metadata, session,
+		function() return Shots.save(root, data, true) end)
+	if not ok then return false, save_error end
+	return true, removed
 end
 
 function Shots.delete_work_type(root, id, work_type, session)
-	local data, shot = stored_shot(root, id)
-	if not shot then return false, "Shot was not found." end
+	local data, shot, _, err = stored_shot(root, id)
+	if not shot then return false, err or "Shot was not found." end
 	ensure_hierarchy(shot)
 	local kept, removed = {}, false
 	for _, branch in ipairs(shot.work_branches or {}) do
 		if branch.work_type == work_type then removed = true else table.insert(kept, branch) end
 	end
 	if not removed then return false, "Work Type was not found." end
-	Recycle.move(root, Paths.join(shot_base_folder(root, shot), Paths.safe_name(work_type)), session)
 	shot.work_branches = kept
-	return Shots.save(root, data)
+	local folder = Paths.join(shot_base_folder(root, shot), Paths.safe_name(work_type))
+	local metadata = Paths.join(shot_metadata_folder(root, shot), Paths.safe_name(work_type))
+	return Recycle.with_metadata(root, folder, metadata, session, function() return Shots.update(root, shot) end)
 end
 
 function Shots.delete_work_item(root, id, branch_id, session)
-	local data, shot = stored_shot(root, id)
-	if not shot then return false, "Shot was not found." end
+	local data, shot, _, err = stored_shot(root, id)
+	if not shot then return false, err or "Shot was not found." end
 	ensure_hierarchy(shot)
 	for index, branch in ipairs(shot.work_branches or {}) do
 		if branch.id == branch_id then
-			Recycle.move(root, Paths.join(shot_base_folder(root, shot), Paths.safe_name(branch.work_type), Paths.safe_name(branch.work_item or "Default")), session)
+			local folder = Paths.join(shot_base_folder(root, shot), Paths.safe_name(branch.work_type), Paths.safe_name(branch.work_item or "Default"))
 			table.remove(shot.work_branches, index)
-			return Shots.save(root, data)
+			return Recycle.with_metadata(root, folder, branch_metadata_path(root, shot, branch), session,
+				function() return Shots.update(root, shot) end)
 		end
 	end
 	return false, "Work Item was not found."
@@ -316,32 +231,6 @@ function Shots.branch(shot, branch_id)
 		end
 	end
 	return shot.work_branches and shot.work_branches[1] or nil
-end
-
-function Shots.branch_item(shot, branch)
-	if not shot or not branch then return nil end
-	return {
-		id = shot.id,
-		kind = "shot",
-		name = shot.name,
-		safe_name = shot.safe_name,
-		type = "Shot",
-		episode = shot.episode or "",
-		sequence = shot.sequence or "",
-		owner = shot.owner,
-		created = shot.created,
-		description = shot.description,
-		work_type = branch.work_type,
-		work_item = branch.work_item or "Default",
-		latest_version = branch.latest_version or 0,
-		version_counter = branch.version_counter or branch.latest_version or 0,
-		workfiles = branch.workfiles or {},
-		publishes = branch.publishes or {},
-		live_publish = branch.live_publish,
-		preview_path = branch.preview_path or shot.preview_path or "",
-		_source_shot = shot,
-		_source_branch = branch
-	}
 end
 
 function Shots.sync_branch_item(item)
@@ -365,15 +254,20 @@ function Shots.sync_branch_item(item)
 	return shot
 end
 
+local function append_branch(root, shot, branch)
+	table.insert(shot.work_branches, branch)
+	local ok, err = Shots.update(root, shot)
+	if not ok then table.remove(shot.work_branches); return false, err end
+	return true, branch
+end
+
 function Shots.add_work_type(root, shot, work_type)
 	if not shot or not work_type or work_type == "" then return false, "Work Type is required." end
 	ensure_hierarchy(shot)
 	for _, branch in ipairs(shot.work_branches or {}) do
 		if branch.work_type == work_type and (branch.work_item or "Default") == "Default" then return false, "Work Type already exists." end
 	end
-	local branch = new_branch(work_type, "Default")
-	table.insert(shot.work_branches, branch)
-	return Shots.update(root, shot), branch
+	return append_branch(root, shot, new_branch(work_type, "Default"))
 end
 
 function Shots.add_work_item(root, shot, work_type, work_item)
@@ -384,31 +278,7 @@ function Shots.add_work_item(root, shot, work_type, work_item)
 			return false, "Work Item already exists."
 		end
 	end
-	local branch = new_branch(work_type, work_item)
-	table.insert(shot.work_branches, branch)
-	return Shots.update(root, shot), branch
-end
-
--- Shot manifests keep hierarchy only. Each work item owns its own small
--- metadata file, containing its work and publish version history.
-local function metadata_root(root)
-	return Paths.join(root, "00_Pipeline", "Metadata", "Shots")
-end
-
-local function episode_folder(shot)
-	return Paths.safe_name((shot.episode and shot.episode ~= "") and shot.episode or "Default")
-end
-
-local function shot_metadata_folder(root, shot)
-	return Paths.join(metadata_root(root), episode_folder(shot), Paths.safe_name(shot.sequence or "Sequence"), shot.safe_name or Paths.safe_name(shot.name))
-end
-
-local function manifest_path(root, shot)
-	return Paths.join(shot_metadata_folder(root, shot), "shot.json")
-end
-
-local function branch_metadata_path(root, shot, branch)
-	return Paths.join(shot_metadata_folder(root, shot), Paths.safe_name(branch.work_type), Paths.safe_name(branch.work_item or "Default") .. ".json")
+	return append_branch(root, shot, new_branch(work_type, work_item))
 end
 
 local function index_path(root)
@@ -440,113 +310,324 @@ local function index_entry(shot)
 	return {id = shot.id, name = shot.name, safe_name = shot.safe_name, episode = shot.episode or "", sequence = shot.sequence or "", owner = shot.owner or "", created = shot.created, description = shot.description or ""}
 end
 
-local function persist_shot(root, shot)
+local function persist_shot(root, shot, migrating)
 	ensure_hierarchy(shot)
-	local ok = Metadata.write(manifest_path(root, shot), manifest_record(shot))
+	local path = manifest_path(root, shot)
+	local ok, err
+	local existing
+	if migrating then
+		existing, err = Metadata.read(path)
+		if err then return false, err end
+		if existing and existing.id ~= shot.id then return false, "Manifest path belongs to a different record: " .. path end
+	end
+	local seen = {}
 	for _, branch in ipairs(shot.work_branches or {}) do
-		local path = branch_metadata_path(root, shot, branch)
-		if branch.workfiles ~= nil or branch.publishes ~= nil or not Paths.exists(path) then
-			ok = Metadata.write(path, branch_record(branch)) and ok
+		local history = branch_metadata_path(root, shot, branch)
+		local key = history:lower()
+		if seen[key] then return false, "Duplicate work item path: " .. history end
+		seen[key] = true
+		if migrating or branch.workfiles or branch.publishes then
+			ok, err = Metadata.ensure_branch(history, branch_record(branch))
+			if not ok then return false, err end
 		end
 	end
-	return ok
+	if not existing then return Metadata.write_manifest(path, manifest_record(shot), shot) end
+	return true
 end
 
-local function read_shot(root, entry)
-	local path = Paths.join(metadata_root(root), episode_folder(entry), Paths.safe_name(entry.sequence or "Sequence"), entry.safe_name or Paths.safe_name(entry.name), "shot.json")
-	local shot = Metadata.read(path, nil)
-	if not shot then return nil end
+local function read_shot(path, expected_id, alternate_entries)
+	local shot, err, _, text = Metadata.read(path)
+	if not shot then return nil, err or "Missing shot manifest: " .. path end
+	local matches = shot.id == expected_id or (alternate_entries and alternate_entries[shot.id])
+	if not shot.id or not matches or type(shot.work_branches) ~= "table" then
+		return nil, "Invalid or mismatched shot manifest: " .. path
+	end
+	shot._manifest_text = text
 	shot.safe_name = shot.safe_name or Paths.safe_name(shot.name)
 	shot.kind = "shot"
 	ensure_hierarchy(shot)
 	return shot
 end
 
-local function save_index(root, data)
-	return Metadata.write(index_path(root), data)
+local function save_index(root, data, previous)
+	return Metadata.write_snapshot(index_path(root), data, previous or false)
 end
 
 local function ensure_migrated(root)
-	if Paths.exists(migration_path(root)) or not Paths.exists(shots_path(root)) then return end
-	local legacy = Metadata.read(shots_path(root), {shots = {}, episodes = {}, sequences = {}})
-	for _, shot in ipairs(legacy.shots or {}) do persist_shot(root, shot) end
-	local stubs = {}
-	for _, shot in ipairs(legacy.shots or {}) do table.insert(stubs, index_entry(shot)) end
-	save_index(root, {shots = stubs, episodes = legacy.episodes or {}, sequences = legacy.sequences or {}})
-	Metadata.write(migration_path(root), {source = "shots.json", migrated = os.date("%Y-%m-%d %H:%M:%S")})
+	return Metadata.migrate(migration_path(root), shots_path(root), function(legacy)
+		local current, err, _, text = Metadata.read(index_path(root), {shots = {}, episodes = {}, sequences = {}})
+		if err then return false, err end
+		local function merge(field, entries, key)
+			local merged = current[field] or {}
+			local seen = {}
+			for _, entry in ipairs(merged) do seen[key(entry)] = true end
+			for _, entry in ipairs(entries or {}) do
+				local id = key(entry)
+				if not seen[id] then
+					table.insert(merged, entry)
+					seen[id] = true
+				end
+			end
+			current[field] = merged
+		end
+		local stubs = {}
+		for _, shot in ipairs(legacy.shots or {}) do
+			local ok, save_error = persist_shot(root, shot, true)
+			if not ok then return false, save_error end
+			table.insert(stubs, index_entry(shot))
+		end
+		merge("shots", stubs, function(entry) return entry.id end)
+		merge("episodes", legacy.episodes, function(entry) return entry.name end)
+		merge("sequences", legacy.sequences, function(entry) return (entry.episode or "") .. "|" .. entry.sequence end)
+		return save_index(root, current, text)
+	end)
+end
+
+local function load_index(root)
+	local empty = {shots = {}, episodes = {}, sequences = {}}
+	local ok, err = ensure_migrated(root)
+	if not ok then return empty, err end
+	return Metadata.read(index_path(root), empty)
+end
+
+local function create_in_index(root, create)
+	Paths.mkdir(metadata_root(root))
+	local lock_path = index_path(root) .. ".create.lock"
+	if not Paths.lock_directory(lock_path) then
+		return nil, "Could not lock shot creation. Please try again."
+	end
+	local ok, result, err = pcall(function()
+		local index, read_error, _, text = load_index(root)
+		if read_error then return nil, read_error end
+		index.shots = index.shots or {}
+		return create(index, text)
+	end)
+	Paths.unlock_directory(lock_path)
+	if not ok then return nil, tostring(result) end
+	return result, err
+end
+
+local function indexed_shot_names(root, index)
+	local names = {}
+	for _, entry in ipairs(index.shots) do
+		names[manifest_path(root, entry):lower()] = entry.name
+	end
+	return names
+end
+
+function Shots.sequences(root, use_episodes, index)
+	local data = index or load_index(root)
+	local out = {}
+	local seen = {}
+	if use_episodes then
+		for _, episode in ipairs(data.episodes or {}) do
+			local name = episode.name or ""
+			if name ~= "" and not seen[name .. "|"] then
+				seen[name .. "|"] = true
+				table.insert(out, {episode = name, sequence = ""})
+			end
+		end
+	end
+	for _, seq in ipairs(data.sequences or {}) do
+		local key = (use_episodes and (seq.episode or "") or "") .. "|" .. (seq.sequence or "")
+		if seq.sequence and seq.sequence ~= "" and not seen[key] then
+			seen[key] = true
+			table.insert(out, {episode = seq.episode or "", sequence = seq.sequence})
+		end
+	end
+	for _, shot in ipairs(data.shots or {}) do
+		local key = (use_episodes and (shot.episode or "") or "") .. "|" .. (shot.sequence or "")
+		if shot.sequence and shot.sequence ~= "" and not seen[key] then
+			seen[key] = true
+			table.insert(out, {episode = shot.episode or "", sequence = shot.sequence})
+		end
+	end
+	return out
+end
+
+
+-- Episode and sequence edits only change the index; existing shot files
+-- and work-item histories must not be rewritten.
+function Shots.add_episode(root, name)
+	if not name or name == "" then return false, "Episode is required." end
+	return create_in_index(root, function(data, text)
+		data.episodes = data.episodes or {}
+		for _, episode in ipairs(data.episodes) do
+			if episode.name == name then return false, "Episode already exists." end
+		end
+		table.insert(data.episodes, {name = name, created = os.date("%Y-%m-%d %H:%M:%S")})
+		return save_index(root, data, text)
+	end)
+end
+
+function Shots.add_sequence(root, episode, sequence)
+	if not sequence or sequence == "" then return false, "Sequence is required." end
+	return create_in_index(root, function(data, text)
+		data.sequences = data.sequences or {}
+		for _, seq in ipairs(data.sequences) do
+			if (seq.episode or "") == (episode or "") and seq.sequence == sequence then
+				return false, "Sequence already exists."
+			end
+		end
+		table.insert(data.sequences, {episode = episode or "", sequence = sequence, created = os.date("%Y-%m-%d %H:%M:%S")})
+		return save_index(root, data, text)
+	end)
+end
+
+function Shots.add_sequence_with_shots(root, episode, sequence, shot_count, work_types, owner)
+	if not sequence or sequence == "" then return false, "Sequence is required." end
+	shot_count = math.floor(tonumber(shot_count) or 0)
+	if shot_count < 1 then return false, "Shot Count must be at least 1." end
+	local created, err = create_in_index(root, function(index, text)
+		index.sequences = index.sequences or {}
+		for _, entry in ipairs(index.sequences) do
+			if (entry.episode or "") == (episode or "") and entry.sequence == sequence then
+				return nil, "Sequence already exists."
+			end
+		end
+		local existing_names = indexed_shot_names(root, index)
+		local shots = {}
+		for number = 1, shot_count do
+			local name = "SH0" .. tostring(number * 10)
+			local shot = build_shot(name, owner, "", work_types or {"Layout"}, episode, sequence)
+			local existing = existing_names[manifest_path(root, shot):lower()]
+			if existing then return nil, "Shot already exists in this sequence: " .. existing end
+			shot.variant = "Default"
+			table.insert(shots, shot)
+		end
+		for _, shot in ipairs(shots) do
+			local ok, save_error = persist_shot(root, shot)
+			if not ok then return nil, save_error or "Could not save shot metadata." end
+			table.insert(index.shots, index_entry(shot))
+		end
+		table.insert(index.sequences, {episode = episode or "", sequence = sequence, created = os.date("%Y-%m-%d %H:%M:%S")})
+		local ok, save_error = save_index(root, index, text)
+		if not ok then return nil, save_error or "Could not save shot index." end
+		return shots
+	end)
+	if not created then return false, err end
+	return true, created
+end
+
+-- Older indexes may contain several IDs for one shot.json. Keep the first
+-- list position and let the manifest decide which entry owns that path.
+local function group_shot_entries(root, entries)
+	local groups, by_path = {}, {}
+	local windows = package.config:sub(1, 1) == "\\"
+	for _, entry in ipairs(entries) do
+		local path = manifest_path(root, entry)
+		local key = windows and path:lower() or path
+		local group = by_path[key]
+		if not group then
+			group = {path = path, first = entry}
+			by_path[key] = group
+			groups[#groups + 1] = group
+		elseif entry.id and entry.id ~= group.first.id then
+			group.alternates = group.alternates or {}
+			group.alternates[entry.id] = entry
+		end
+	end
+	return groups
 end
 
 function Shots.load(root)
-	ensure_migrated(root)
-	local index = Metadata.read(index_path(root), {shots = {}, episodes = {}, sequences = {}})
-	local data = {shots = {}, episodes = index.episodes or {}, sequences = index.sequences or {}}
-	for _, entry in ipairs(index.shots or {}) do
-		local shot = read_shot(root, entry)
-		if shot then table.insert(data.shots, shot) end
+	local index, err, _, text = load_index(root)
+	local data = {shots = {}, episodes = index.episodes or {}, sequences = index.sequences or {}, _index_text = text}
+	if err then return data, err, index end
+	local visible = {}
+	for _, group in ipairs(group_shot_entries(root, index.shots or {})) do
+		local shot, manifest_error = read_shot(group.path, group.first.id, group.alternates)
+		if shot then
+			visible[#visible + 1] = (group.alternates and group.alternates[shot.id]) or group.first
+			table.insert(data.shots, shot)
+		else
+			visible[#visible + 1] = group.first
+			err = err or manifest_error
+		end
 	end
-	return data
+	-- This is only the in-memory index used by the browser.
+	index.shots = visible
+	data._load_error = err
+	return data, err, index
 end
 
-function Shots.save(root, data)
+function Shots.save(root, data, index_only)
 	data = data or {shots = {}, episodes = {}, sequences = {}}
+	if data._load_error then return false, data._load_error end
 	local stubs = {}
 	for _, shot in ipairs(data.shots or {}) do
-		persist_shot(root, shot)
+		if not index_only then
+			local ok, err = persist_shot(root, shot)
+			if not ok then return false, err end
+		end
 		table.insert(stubs, index_entry(shot))
 	end
-	return save_index(root, {shots = stubs, episodes = data.episodes or {}, sequences = data.sequences or {}})
+	local ok, err, text = save_index(root, {shots = stubs, episodes = data.episodes or {}, sequences = data.sequences or {}}, data._index_text)
+	if ok then data._index_text = text end
+	return ok, err
 end
 
 function Shots.list(root)
-	return Shots.load(root).shots
+	local data, err = Shots.load(root)
+	return data.shots, err
 end
 
 function Shots.create(root, name, owner, description, work_types, episode, sequence)
 	local shot = build_shot(name, owner, description, work_types, episode, sequence)
-	persist_shot(root, shot)
-	local index = Metadata.read(index_path(root), {shots = {}, episodes = {}, sequences = {}})
-	index.shots = index.shots or {}
-	table.insert(index.shots, index_entry(shot))
-	save_index(root, index)
-	return shot
+	return create_in_index(root, function(index, text)
+		local existing = indexed_shot_names(root, index)[manifest_path(root, shot):lower()]
+		if existing then return nil, "Shot already exists in this sequence: " .. existing end
+		local ok, save_error = persist_shot(root, shot)
+		if not ok then return nil, save_error end
+		table.insert(index.shots, index_entry(shot))
+		ok, save_error = save_index(root, index, text)
+		if not ok then return nil, save_error end
+		return shot
+	end)
 end
 
 function Shots.create_cached(root, shots, name, owner, description, work_types, episode, sequence)
-	local shot = Shots.create(root, name, owner, description, work_types, episode, sequence)
+	local shot, err = Shots.create(root, name, owner, description, work_types, episode, sequence)
+	if not shot then return nil, err end
 	if shots then table.insert(shots, shot) end
 	return shot
 end
 
-function Shots.branch_item(root, shot, branch)
+function Shots.branch_item(root, shot, branch, recover)
 	if not branch then branch, shot, root = shot, root, nil end
 	if not shot or not branch then return nil end
-	local stored = root and Metadata.read(branch_metadata_path(root, shot, branch), {}) or {}
-	branch.latest_version = stored.latest_version or branch.latest_version or 0
-	branch.version_counter = stored.version_counter or branch.version_counter or branch.latest_version or 0
-	branch.workfiles = stored.workfiles or branch.workfiles or {}
-	branch.publishes = stored.publishes or branch.publishes or {}
-	branch.live_publish = stored.live_publish or branch.live_publish
-	branch.preview_path = stored.preview_path or branch.preview_path or ""
+	local stored, err, history
+	if root then
+		stored, err, history = Metadata.read_branch(branch_metadata_path(root, shot, branch), branch, recover)
+		if err then return nil, err end
+	end
+	stored = stored or branch
 	return {id = shot.id, kind = "shot", name = shot.name, safe_name = shot.safe_name, type = "Shot",
 		episode = shot.episode or "", sequence = shot.sequence or "", owner = shot.owner, created = shot.created,
 		description = shot.description, work_type = branch.work_type, work_item = branch.work_item or "Default",
-		latest_version = branch.latest_version, version_counter = branch.version_counter, workfiles = branch.workfiles,
-		publishes = branch.publishes, live_publish = branch.live_publish, preview_path = branch.preview_path or "",
-		_source_shot = shot, _source_branch = branch}
+		latest_version = stored.latest_version or 0, version_counter = stored.version_counter or stored.latest_version or 0,
+		workfiles = stored.workfiles or {}, publishes = stored.publishes or {}, live_publish = stored.live_publish,
+		preview_path = stored.preview_path or "", _source_shot = shot, _source_branch = branch, _history_text = history}
+end
+
+function Shots.reload_branch(root, item, recover)
+	local source = item._source_shot
+	local shot, err = read_shot(manifest_path(root, source), source.id)
+	if not shot then return nil, err end
+	for _, branch in ipairs(shot.work_branches or {}) do
+		if branch.id == item._source_branch.id then return Shots.branch_item(root, shot, branch, recover) end
+	end
+	return nil, "The selected shot work item was removed."
 end
 
 function Shots.update(root, updated)
 	if updated and updated._source_branch then
-		local branch = updated._source_branch
-		branch.latest_version = updated.latest_version or 0
-		branch.version_counter = updated.version_counter or branch.version_counter or 0
-		branch.workfiles = updated.workfiles or {}
-		branch.publishes = updated.publishes or {}
-		branch.live_publish = updated.live_publish
-		branch.preview_path = updated.preview_path or ""
-		return Metadata.write(branch_metadata_path(root, updated._source_shot, branch), branch_record(branch))
+		local branch = branch_record(updated)
+		branch.id = updated._source_branch.id
+		return Metadata.write_branch(branch_metadata_path(root, updated._source_shot, branch), branch, updated)
 	end
-	return updated and persist_shot(root, updated) or false
+	if updated then return persist_shot(root, updated) end
+	return false, "No shot metadata to save."
 end
 
 return Shots

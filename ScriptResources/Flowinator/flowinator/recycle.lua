@@ -19,7 +19,31 @@ function Recycle.move(project_root, source, session)
 	session = session or Recycle.begin(project_root)
 	local relative = Paths.relative(project_root, source)
 	if relative == "" or relative == source then return false end
-	return Paths.move(source, Paths.join(session, relative))
+	local destination = Paths.join(session, relative)
+	local ok, _, code = Paths.move(source, destination)
+	return ok, destination, code
+end
+
+-- Keep removed histories with their workfiles, so reusing a name never
+-- overwrites an old history. An unused item may have no work folder yet.
+function Recycle.with_metadata(root, folder, metadata, session, save)
+	session = session or Recycle.begin(root)
+	local moved, destination, code = Recycle.move(root, folder, session)
+	if not moved and code ~= 2 then return false, "Could not recycle " .. folder end
+	local archived, backup, archive_code = Recycle.move(root, metadata, session)
+	local ok, err
+	if archived or archive_code == 2 then
+		local called
+		called, ok, err = pcall(save)
+		if not called then err, ok = tostring(ok), false end
+		if ok then return true end
+	else
+		err = "Could not recycle " .. metadata
+	end
+	err = err or "Could not update the project."
+	if archived and not Paths.move(backup, metadata) then err = err .. "\nMetadata backup: " .. backup end
+	if moved and not Paths.move(destination, folder) then err = err .. "\nWorkfile backup: " .. destination end
+	return false, err
 end
 
 function Recycle.clear(project_root)

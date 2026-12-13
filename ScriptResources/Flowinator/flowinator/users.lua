@@ -60,7 +60,7 @@ local function save_local_session(root, username)
 end
 
 function Users.load(root)
-	local data = Metadata.read(users_path(root), {users = {}})
+	local data, err = Metadata.read(users_path(root), {users = {}})
 	data.users = data.users or {}
 	-- Existing projects predate roles. Keep their current users fully functional.
 	for _, user in ipairs(data.users) do
@@ -68,18 +68,75 @@ function Users.load(root)
 			user.role = Users.ROLE_ADMIN
 		end
 	end
-	return data
+	return data, err
 end
 
 function Users.save(root, data)
 	return Metadata.write(users_path(root), data)
 end
 
-function Users.add(root, username, password, role)
+-- Pass the password via stdin. Only the result is written to a local temp file.
+local password_command = table.concat({
+	"import hashlib,hmac,os,sys",
+	"output,password,salt,expected=sys.stdin.buffer.read().splitlines()",
+	"salt=bytes.fromhex(salt.decode()) if salt else os.urandom(16)",
+	"digest=hashlib.pbkdf2_hmac('sha256',bytes.fromhex(password.decode()),salt,600000).hex()",
+	"result=('yes' if hmac.compare_digest(digest,expected.decode()) else 'no') if expected else salt.hex()+' '+digest",
+	"open(os.fsdecode(bytes.fromhex(output.decode())),'x',encoding='ascii').write(result)"
+}, ";")
+
+local function hex(value)
+	return (value:gsub(".", function(byte) return string.format("%02x", byte:byte()) end))
+end
+
+local function password_result(password, verifier)
+	if verifier and (type(verifier) ~= "table" or verifier.version ~= 1
+		or type(verifier.salt) ~= "string" or not verifier.salt:match("^%x+$") or #verifier.salt ~= 32
+		or type(verifier.digest) ~= "string" or not verifier.digest:match("^%x+$") or #verifier.digest ~= 64) then
+		return nil, "Invalid password verifier in project metadata."
+	end
+	local windows = package.config:sub(1, 1) == "\\"
+	local base = os.getenv("TEMP") or os.getenv("TMPDIR") or "/tmp"
+	local output = Paths.temp_sibling(Paths.join(base, "flowinator-password"))
+	local command = windows and ('python -I -c "' .. password_command .. '" >nul 2>nul')
+		or ("python3 -I -c " .. Paths.shell_quote(password_command) .. " >/dev/null 2>&1")
+	local opened, pipe = pcall(io.popen, command, "w")
+	if opened and pipe then
+		pipe:write(hex(output), "\n", hex(password), "\n",
+			verifier and verifier.salt or "", "\n", verifier and verifier.digest or "", "\n")
+		pipe:close()
+	end
+	local file = io.open(output, "rb")
+	if file then
+		local value = file:read("*a")
+		file:close()
+		os.remove(output)
+		if verifier and (value == "yes" or value == "no") then return value == "yes" end
+		local salt, digest
+		if value then salt, digest = value:match("^(%x+) (%x+)$") end
+		if salt and #salt == 32 and digest and #digest == 64 then
+			return {version = 1, salt = salt, digest = digest}
+		end
+	end
+	return nil, "Password verification needs Python 3 with hashlib.pbkdf2_hmac on this workstation."
+end
+
+local function with_user_write(root, operation, ...)
+	local path = users_path(root) .. ".lock"
+	Paths.mkdir(path:match("^(.*)[/\\\\][^/\\\\]+$"))
+	if not Paths.lock_directory(path) then return false, "Could not lock project users: " .. path end
+	local called, ok, err = pcall(operation, root, ...)
+	Paths.unlock_directory(path)
+	if not called then return false, tostring(ok) end
+	return ok, err
+end
+
+local function add_user(root, username, password, role)
 	if not username or username == "" or not password or password == "" then
 		return false, "Username and Password are required."
 	end
-	local data = Users.load(root)
+	local data, err = Users.load(root)
+	if err then return false, err end
 	for _, user in ipairs(data.users) do
 		if user.username == username then
 			return false, "User already exists."
@@ -90,14 +147,15 @@ function Users.add(root, username, password, role)
 	else
 		role = normalize_role(role)
 	end
+	local verifier, password_error = password_result(password)
+	if not verifier then return false, password_error end
 	table.insert(data.users, {
 		username = username,
-		password = password,
+		password_verifier = verifier,
 		role = role,
 		created = os.date("%Y-%m-%d %H:%M:%S")
 	})
-	Users.save(root, data)
-	return true
+	return Users.save(root, data)
 end
 
 function Users.find(root, username)
@@ -125,11 +183,12 @@ function Users.can_delete_item(root, username, item)
 	return item and item.owner and item.owner == username
 end
 
-function Users.set_role(root, username, role)
+local function set_role(root, username, role)
 	if not username or username == "" then
 		return false, "Select a user first."
 	end
-	local data = Users.load(root)
+	local data, err = Users.load(root)
+	if err then return false, err end
 	for _, user in ipairs(data.users or {}) do
 		if user.username == username then
 			if user.role == Users.ROLE_ADMIN and normalize_role(role) ~= Users.ROLE_ADMIN then
@@ -148,14 +207,15 @@ function Users.set_role(root, username, role)
 	return false, "User was not found."
 end
 
-function Users.delete(root, username, actor)
+local function delete_user(root, username, actor)
 	if not username or username == "" then
 		return false, "Select a user first."
 	end
 	if actor and not Users.can_manage_project(root, actor) then
 		return false, "Only Project Admins can manage users."
 	end
-	local data = Users.load(root)
+	local data, err = Users.load(root)
+	if err then return false, err end
 	local removed_user = nil
 	for _, user in ipairs(data.users or {}) do
 		if user.username == username then removed_user = user break end
@@ -182,7 +242,8 @@ function Users.delete(root, username, actor)
 		return false, "User was not found."
 	end
 	data.users = kept
-	Users.save(root, data)
+	local saved, save_error = Users.save(root, data)
+	if not saved then return false, save_error end
 	if current_user == username and current_root == root then
 		current_user = nil
 		current_root = nil
@@ -199,16 +260,54 @@ function Users.clear_current(root)
 	end
 end
 
+function Users.add(root, username, password, role)
+	return with_user_write(root, add_user, username, password, role)
+end
+
+function Users.set_role(root, username, role)
+	return with_user_write(root, set_role, username, role)
+end
+
+function Users.delete(root, username, actor)
+	return with_user_write(root, delete_user, username, actor)
+end
+
+local function upgrade_password(root, username, password, verifier)
+	local data, err = Users.load(root)
+	if err then return false, err end
+	for _, user in ipairs(data.users) do
+		if user.username == username then
+			if user.password_verifier then return password_result(password, user.password_verifier) end
+			if user.password ~= password then break end
+			user.password = nil
+			user.password_verifier = verifier
+			return Users.save(root, data)
+		end
+	end
+	return false, "Invalid username or password."
+end
+
 function Users.login(root, username, password)
 	if not username or username == "" or not password or password == "" then
 		return false, "Username and Password are required."
 	end
-	local data = Users.load(root)
+	local data, read_error = Users.load(root)
+	if read_error then return false, read_error end
 	for _, user in ipairs(data.users) do
-		if user.username == username and user.password == password then
+		if user.username == username then
+			local ok, err
+			if user.password_verifier then
+				ok, err = password_result(password, user.password_verifier)
+			elseif user.password == password then
+				local verifier
+				verifier, err = password_result(password)
+				if verifier then ok, err = with_user_write(root, upgrade_password, username, password, verifier) end
+			end
+			if not ok then return false, err or "Invalid username or password." end
+			local saved, session_error = save_local_session(root, username)
+			if not saved then return false, session_error or "Could not save the local session." end
 			current_user = username
 			current_root = root
-			save_local_session(root, username)
 			return true
 		end
 	end
