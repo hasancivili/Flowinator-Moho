@@ -51,14 +51,13 @@ local MSG_RECOVER_WORKFILES = 50054
 local MSG_PROJECT_INFO = 50055
 local MSG_FILTER = 50056
 local MSG_CLEAR_FILTER = 50057
+local MSG_ITEM_INFO = 50058
 local MSG_PROJECT_DIALOG_BROWSE_LOCATION = 50201
 local MSG_PROJECT_DIALOG_BROWSE_ROOT = 50202
 local MSG_SETTINGS_ADD_USER = 50301
-local MSG_SETTINGS_TOGGLE_EPISODES = 50302
 local MSG_SETTINGS_DELETE_USER = 50303
 local MSG_SETTINGS_ROLE_ADMIN = 50304
 local MSG_SETTINGS_ROLE_ARTIST = 50305
-local MSG_SETTINGS_SET_USER_ROLE = 50306
 local MSG_SETTINGS_USER_SELECTED = 50307
 local MSG_SETTINGS_EMPTY_RECYCLE = 50308
 local MSG_PREVIEW_SET_NEW = 50401
@@ -290,19 +289,25 @@ local function clip(value, size)
 	return text:sub(1, utf8.offset(text, size - 2) - 1) .. "..."
 end
 
+local function append_text(list, value, width)
+	for line in (tostring(value) .. "\n"):gmatch("([^\n]*)\n") do
+		while #line > 0 do
+			local limit = utf8.offset(line, width + 1)
+			if limit and limit <= #line then
+				local split = line:sub(1, limit - 1):match("^.*[%s/\\]()")
+				if split and split > limit / 2 then limit = split end
+			end
+			list:AddItem(limit and line:sub(1, limit - 1) or line, false)
+			line = limit and line:sub(limit) or ""
+		end
+	end
+end
+
 local function show_details(title, lines)
 	local dialog = LM.GUI.SimpleDialog(title, {})
 	local list = LM.GUI.TextList(600, 300, 0)
 	dialog:GetLayout():AddChild(list, LM.GUI.ALIGN_FILL)
-	for _, value in ipairs(lines) do
-		for line in (tostring(value) .. "\n"):gmatch("([^\n]*)\n") do
-			while #line > 0 do
-				local limit = utf8.offset(line, 81)
-				list:AddItem(limit and line:sub(1, limit - 1) or line, false)
-				line = limit and line:sub(limit) or ""
-			end
-		end
-	end
+	for _, value in ipairs(lines) do append_text(list, value, 80) end
 	dialog:DoModal()
 end
 
@@ -344,6 +349,58 @@ local function short_text(control, value, width)
 	value = tostring(value or "")
 	set_text(control, clip(value:gsub("%s+", " "), width))
 	call_method(control, "SetTooltip", value)
+end
+
+-- Keep labels aligned across native layouts, including on high-DPI displays.
+local function labeled_value(layout, label, width, label_width)
+	layout:PushH()
+	local key = add_dynamic(layout, label, label_width or 58)
+	local value = add_dynamic(layout, "", width)
+	layout:Pop()
+	return value, key
+end
+
+local function show_folder(control, path, width)
+	path = path or ""
+	local display = path
+	if (utf8.len(path) or 0) > width then
+		-- Preserve both the drive/share and the project folder.
+		display = path:sub(1, utf8.offset(path, 13) - 1) .. "..." .. path:sub(utf8.offset(path, 15 - width))
+	end
+	set_text(control, display)
+	call_method(control, "SetTooltip", path)
+end
+
+local function add_checkbox(layout, label, checked)
+	local box = LM.GUI.CheckBox(label)
+	box:SetValue(not not checked)
+	layout:AddChild(box, LM.GUI.ALIGN_LEFT)
+	return box
+end
+
+-- These dialogs work entirely from the visible selection. Long notes and
+-- paths scroll independently without pushing the other fields off screen.
+local function show_info(title, fields, sections)
+	local dialog = LM.GUI.SimpleDialog(title, {})
+	local l = dialog:GetLayout()
+	for _, field in ipairs(fields) do
+		local text = field[2]
+		if not text or text == "" then text = "-" end
+		short_text(labeled_value(l, field[1], 430, 90), text, 65)
+	end
+	for _, section in ipairs(sections) do
+		l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
+		add_label(l, section[1])
+		local content = section[2]
+		if content and content ~= "" then
+			local list = LM.GUI.TextList(530, 58, 0)
+			l:AddChild(list, LM.GUI.ALIGN_FILL)
+			append_text(list, content, 68)
+		else
+			add_label(l, "None")
+		end
+	end
+	dialog:DoModal()
 end
 
 local function resolve_preview_path(root, path)
@@ -542,175 +599,198 @@ end
 
 local ProjectSettingsDialog = {}
 
-local function settings_episode_status()
-	return ProjectSettingsDialog.use_episodes and "Use Episodes: On" or "Use Episodes: Off"
+local function selected_settings_user(d)
+	local index = call_method(d.usersList, "SelItem") or -1
+	return d.user_rows and d.user_rows[index + 1]
 end
 
-local function refresh_settings_users(d)
+local function update_user_actions(d)
+	local row = selected_settings_user(d)
+	local admin = row and row.role == Users.ROLE_ADMIN
+	local last_admin = admin and d.admin_count == 1
+	local description = "Select a user to manage their role or remove them."
+	if row then
+		description = row.username .. "   /   " .. Users.role_label(row.role)
+		if last_admin then
+			description = description .. "   /   Only admin"
+		elseif row.created ~= "" then
+			description = description .. "   /   Added " .. row.created:sub(1, 10)
+		end
+	end
+	short_text(d.selectedUser, description, 60)
+	call_method(d.makeAdmin, "Enable", row ~= nil and not admin)
+	call_method(d.makeArtist, "Enable", not not (admin and not last_admin))
+	call_method(d.deleteUser, "Enable", row ~= nil and not last_admin)
+end
+
+local function refresh_settings_users(d, data, select_name)
+	local err
+	if not data then data, err = Users.load(state.project.root) end
+	d.loading_users = true
+	d.user_rows, d.admin_count = {}, 0
 	clear_text_list(d.usersList)
-	ProjectSettingsDialog.user_rows = {}
-	if not state.project or not state.project.root then
-		return
+	local selected_index
+	if not err then
+		for _, user in ipairs(data.users or {}) do
+			local name = user.username or ""
+			local role = user.role or Users.ROLE_ARTIST
+			if role == Users.ROLE_ADMIN then d.admin_count = d.admin_count + 1 end
+			if name == select_name then selected_index = #d.user_rows end
+			d.user_rows[#d.user_rows + 1] = {username = name, role = role, created = user.created or ""}
+			local suffix = name == state.current_user and "   (you)" or ""
+			d.usersList:AddItem(name .. "    /    " .. Users.role_label(role) .. suffix, false)
+		end
 	end
-	local data, err = Users.load(state.project.root)
-	if err then alert(err); return end
-	for _, user in ipairs(data.users or {}) do
-		local role = Users.role_label(user.role)
-		table.insert(ProjectSettingsDialog.user_rows, {username = user.username or "", role = user.role})
-		call_method(d.usersList, "AddItem", string.format("%-24s %-16s %s", user.username or "", role, user.created or ""), false)
-	end
+	if selected_index then select_list_item(d.usersList, selected_index) end
 	call_method(d.usersList, "Redraw")
+	d.loading_users = false
+	local count = #d.user_rows
+	set_text(d.usersHeading, err and "PROJECT USERS   /   Unavailable" or ("PROJECT USERS   (" .. count .. ")"))
+	local first = not err and count == 0
+	if first or d.first_account then d.grantAdmin:SetValue(first) end
+	d.first_account = first
+	call_method(d.grantAdmin, "Enable", not err and not first)
+	call_method(d.createUser, "Enable", not err)
+	set_text(d.accountHint, first and "The first user is always a Project Admin." or "New users start as Artists unless you grant admin access.")
+	update_user_actions(d)
+	if err then alert(err) end
 end
 
-local function settings_role_status()
-	return "Role: " .. Users.role_label(ProjectSettingsDialog.selected_role)
+local function project_settings_column(d, l, project)
+	l:PushV(LM.GUI.ALIGN_TOP)
+	add_label(l, "PROJECT DETAILS")
+	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
+	d.name = add_edit(l, "Project name", project.name or "", 280)
+	d.notes = add_edit(l, "Project notes", project.notes or "", 280)
+	d.episodes = add_checkbox(l, "Organize shots by episode", project.use_episodes)
+	d.initial_name, d.initial_notes = text_value(d.name), text_value(d.notes)
+	d.initial_episodes = d.episodes:Value()
+	add_label(l, "Confirm the dialog to save project changes.")
+	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
+	add_label(l, "LOCATION")
+	short_text(labeled_value(l, "Code", 214), project.code, 32)
+	show_folder(labeled_value(l, "Folder", 214), project.root, 32)
+	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
+	add_label(l, "FLOWINATOR RECYCLE")
+	add_label(l, "Emptying the recycle folder is permanent.")
+	add_button(l, "Empty Recycle...", MSG_SETTINGS_EMPTY_RECYCLE)
+	l:Pop()
 end
 
-function ProjectSettingsDialog:new()
+local function user_settings_column(d, l)
+	l:PushV(LM.GUI.ALIGN_TOP)
+	add_label(l, "CREATE USER")
+	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
+	l:PushH()
+	l:PushV(LM.GUI.ALIGN_TOP)
+	d.username = add_edit(l, "Username", "", 190)
+	l:Pop()
+	l:PushV(LM.GUI.ALIGN_TOP)
+	d.password = add_edit(l, "Password", "", 190)
+	l:Pop()
+	l:Pop()
+	d.accountHint = add_dynamic(l, "", 400)
+	l:PushH()
+	d.grantAdmin = add_checkbox(l, "Grant Project Admin access", false)
+	d.createUser = add_button(l, "Create User", MSG_SETTINGS_ADD_USER)
+	l:Pop()
+
+	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
+	d.usersHeading = add_dynamic(l, "PROJECT USERS", 400)
+	d.usersList = LM.GUI.TextList(400, 105, MSG_SETTINGS_USER_SELECTED)
+	l:AddChild(d.usersList, LM.GUI.ALIGN_FILL)
+	d.selectedUser = add_dynamic(l, "", 400)
+	l:PushH()
+	d.makeAdmin = add_button(l, "Make Admin...", MSG_SETTINGS_ROLE_ADMIN)
+	d.makeArtist = add_button(l, "Make Artist...", MSG_SETTINGS_ROLE_ARTIST)
+	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
+	d.deleteUser = add_button(l, "Delete User...", MSG_SETTINGS_DELETE_USER)
+	l:Pop()
+	add_label(l, "User changes take effect immediately.")
+	l:Pop()
+end
+
+function ProjectSettingsDialog:new(user_data)
 	local d = LM.GUI.SimpleDialog("Project Settings", ProjectSettingsDialog)
 	bind_methods(d, ProjectSettingsDialog)
 	ProjectSettingsDialog.dialog = d
 	ProjectSettingsDialog.result = nil
-	local project = state.project or {}
-	ProjectSettingsDialog.initial_name = project.name or ""
-	ProjectSettingsDialog.initial_use_episodes = project.use_episodes and true or false
+	call_method(d, "SetOKLabel", "Save Project")
+	call_method(d, "SetOKButtonLabel", "Save Project")
 	local l = d:GetLayout()
 	l:PushH()
-	l:PushV(LM.GUI.ALIGN_TOP)
-	add_label(l, "PROJECT")
-	d.name = add_edit(l, "Project Name", project.name or "", 246)
-	add_label(l, "Project Code")
-	add_dynamic(l, project.code or "", 246)
-	add_label(l, "Project Location")
-	short_text(add_dynamic(l, "", 246), project.root, 38)
-	ProjectSettingsDialog.use_episodes = project.use_episodes and true or false
-	-- SimpleDialog supplies the lower-right buttons. These calls are harmless on
-	-- older Moho builds that do not expose label setters.
-	call_method(d, "SetOKLabel", "Save")
-	call_method(d, "SetCancelLabel", "Cancel")
-	call_method(d, "SetOKButtonLabel", "Save")
-	call_method(d, "SetCancelButtonLabel", "Cancel")
-	l:PushH()
-	add_button(l, "Use Episodes", MSG_SETTINGS_TOGGLE_EPISODES)
-	d.useEpisodesStatus = add_dynamic(l, settings_episode_status(), 160)
-	l:Pop()
-	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
-	add_button(l, "Empty Flowinator Recycle", MSG_SETTINGS_EMPTY_RECYCLE)
-	l:Pop()
+	project_settings_column(d, l, state.project)
 	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
-	l:PushV(LM.GUI.ALIGN_TOP)
-	add_label(l, "USERS")
-	d.usersList = LM.GUI.TextList(420, 120, MSG_SETTINGS_USER_SELECTED)
-	l:AddChild(d.usersList, LM.GUI.ALIGN_FILL)
-	l:PushH()
-	d.username = add_edit(l, "Username", "", 150)
-	d.password = add_edit(l, "Password", "", 150)
+	user_settings_column(d, l)
 	l:Pop()
-	ProjectSettingsDialog.selected_role = Users.ROLE_ARTIST
-	l:PushH()
-	add_button(l, "Project Admin", MSG_SETTINGS_ROLE_ADMIN)
-	add_button(l, "Artist", MSG_SETTINGS_ROLE_ARTIST)
-	d.roleStatus = add_dynamic(l, settings_role_status(), 150)
-	l:Pop()
-	l:PushH()
-	add_button(l, "Add User", MSG_SETTINGS_ADD_USER)
-	add_button(l, "Set Role", MSG_SETTINGS_SET_USER_ROLE)
-	add_button(l, "Delete User", MSG_SETTINGS_DELETE_USER)
-	l:Pop()
-	l:Pop()
-	l:Pop()
-	refresh_settings_users(d)
+	refresh_settings_users(d, user_data)
 	return d
 end
 
 function ProjectSettingsDialog:HandleMessage(msg)
 	local d = ProjectSettingsDialog.dialog or self
+	if d.loading_users then return end
 	if msg == MSG_SETTINGS_ADD_USER then
-		local ok, err = Users.add(state.project.root, text_value(d.username), text_value(d.password), ProjectSettingsDialog.selected_role)
-		alert(ok and "User added." or err)
-		if ok then
-			text_cache[d.username], text_cache[d.password] = nil, nil
-			set_text(d.username, "")
-			set_text(d.password, "")
-			refresh_settings_users(d)
-		end
-	elseif msg == MSG_SETTINGS_DELETE_USER then
-		local index = call_method(d.usersList, "SelItem") or -1
-		local row = ProjectSettingsDialog.user_rows and ProjectSettingsDialog.user_rows[index + 1]
-		if not row or not row.username or row.username == "" then
-			alert("Select a user first.")
-			return
-		end
-		local confirmed = confirm_warning(
-			"Delete user: " .. row.username .. "?",
-			"This only removes the local Flowinator user.",
-			"Project files will not be deleted."
-		)
-		if not confirmed then return end
-		local ok, err = Users.delete(state.project.root, row.username, state.current_user)
-		alert(ok and "User deleted." or err)
-		if ok then
-			if state.current_user == row.username then
-				state.current_user = nil
-			end
-			refresh_settings_users(d)
-		end
-	elseif msg == MSG_SETTINGS_TOGGLE_EPISODES then
-		ProjectSettingsDialog.use_episodes = not ProjectSettingsDialog.use_episodes
-		set_text(d.useEpisodesStatus, settings_episode_status())
-	elseif msg == MSG_SETTINGS_ROLE_ADMIN then
-		ProjectSettingsDialog.selected_role = Users.ROLE_ADMIN
-		set_text(d.roleStatus, settings_role_status())
-	elseif msg == MSG_SETTINGS_ROLE_ARTIST then
-		ProjectSettingsDialog.selected_role = Users.ROLE_ARTIST
-		set_text(d.roleStatus, settings_role_status())
+		local username = text_value(d.username)
+		local role = (d.first_account or d.grantAdmin:Value()) and Users.ROLE_ADMIN or Users.ROLE_ARTIST
+		local ok, err = Users.add(state.project.root, username, text_value(d.password), role)
+		if not ok then alert(err); return end
+		text_cache[d.username], text_cache[d.password] = nil, nil
+		set_text(d.username, "")
+		set_text(d.password, "")
+		d.grantAdmin:SetValue(false)
+		refresh_settings_users(d, nil, username)
+		alert("User created.", username .. "   /   " .. Users.role_label(role))
 	elseif msg == MSG_SETTINGS_USER_SELECTED then
-		local index = call_method(d.usersList, "SelItem") or -1
-		local row = ProjectSettingsDialog.user_rows and ProjectSettingsDialog.user_rows[index + 1]
-		if row then
-			ProjectSettingsDialog.selected_role = row.role or Users.ROLE_ARTIST
-			set_text(d.roleStatus, settings_role_status())
-		end
-	elseif msg == MSG_SETTINGS_SET_USER_ROLE then
-		local index = call_method(d.usersList, "SelItem") or -1
-		local row = ProjectSettingsDialog.user_rows and ProjectSettingsDialog.user_rows[index + 1]
-		if not row or not row.username or row.username == "" then
-			alert("Select a user first.")
-			return
-		end
-		local ok, err = Users.set_role(state.project.root, row.username, ProjectSettingsDialog.selected_role)
-		alert(ok and "User role updated." or err)
-		if ok then refresh_settings_users(d) end
+		update_user_actions(d)
+	elseif msg == MSG_SETTINGS_ROLE_ADMIN or msg == MSG_SETTINGS_ROLE_ARTIST then
+		local row = selected_settings_user(d)
+		if not row then alert("Select a user first."); return end
+		local role = msg == MSG_SETTINGS_ROLE_ADMIN and Users.ROLE_ADMIN or Users.ROLE_ARTIST
+		if role == row.role then return end
+		if not confirm_warning("Change role for " .. row.username .. "?",
+			"Current role: " .. Users.role_label(row.role), "New role: " .. Users.role_label(role), "Change Role") then return end
+		local ok, err = Users.set_role(state.project.root, row.username, role)
+		if not ok then alert(err); return end
+		refresh_settings_users(d, nil, row.username)
+	elseif msg == MSG_SETTINGS_DELETE_USER then
+		local row = selected_settings_user(d)
+		if not row then alert("Select a user first."); return end
+		if not confirm_warning("Delete " .. row.username .. " from this project?",
+			"This removes the user's project account.", "Their project files will be kept.", "Delete User") then return end
+		local ok, err = Users.delete(state.project.root, row.username, state.current_user)
+		if not ok then alert(err); return end
+		if state.current_user == row.username then state.current_user = nil end
+		refresh_settings_users(d)
 	elseif msg == MSG_SETTINGS_EMPTY_RECYCLE then
-		local confirmed = confirm_warning(
-			"Empty Flowinator Recycle?",
-			"All recycled project files will be permanently deleted.",
-			"This action cannot be undone."
-		)
-		if confirmed then
-			local ok, err = Recycle.clear(state.project.root)
-			alert(ok and "Flowinator Recycle emptied." or err)
-		end
+		if not confirm_warning("Empty Flowinator Recycle?", "All recycled project files will be permanently deleted.",
+			"This action cannot be undone.", "Empty Recycle") then return end
+		local ok, err = Recycle.clear(state.project.root)
+		alert(ok and "Flowinator Recycle emptied." or err)
 	end
 end
 
+-- Only submit edited fields. Managing accounts must not rewrite project.json
+-- or replace notes edited on another workstation while this dialog was open.
+local function project_changes(d)
+	local changes = {}
+	local name, notes, episodes = text_value(d.name), text_value(d.notes), d.episodes:Value()
+	if name ~= d.initial_name then changes.name = name end
+	if notes ~= d.initial_notes then changes.notes = notes end
+	if episodes ~= d.initial_episodes then changes.use_episodes = episodes end
+	if next(changes) then return changes end
+end
+
 function ProjectSettingsDialog:OnOK()
-	local d = ProjectSettingsDialog.dialog or self
-	ProjectSettingsDialog.result = {
-		name = text_value(d.name),
-		use_episodes = ProjectSettingsDialog.use_episodes and true or false
-	}
+	ProjectSettingsDialog.result = project_changes(ProjectSettingsDialog.dialog or self)
 end
 
 function ProjectSettingsDialog:OnCancel()
-	local d = ProjectSettingsDialog.dialog or self
-	local changed = text_value(d.name) ~= (ProjectSettingsDialog.initial_name or "")
-		or (ProjectSettingsDialog.use_episodes and true or false) ~= (ProjectSettingsDialog.initial_use_episodes and true or false)
-	if changed and confirm_warning("Save project setting changes?", "Your changes will be discarded if you cancel.", "", "OK") then
-		ProjectSettingsDialog.result = {
-			name = text_value(d.name),
-			use_episodes = ProjectSettingsDialog.use_episodes and true or false
-		}
+	local changes = project_changes(ProjectSettingsDialog.dialog or self)
+	ProjectSettingsDialog.result = nil
+	if changes and LM.GUI.Alert(LM.GUI.ALERT_WARNING, "Save project changes before closing?",
+		"Account changes have already been applied.", "", "Save Project", "Discard", nil) == 0 then
+		ProjectSettingsDialog.result = changes
 	end
 end
 
@@ -1045,16 +1125,40 @@ local function browser_column(layout, title, width, select_msg, add_msg, delete_
 end
 
 local function build_toolbar(d, l)
+	-- The original wordmark fits beside four rows of project information.
 	l:PushH()
-	d.projectStatus = add_dynamic(l, "No project selected", 168)
-	d.infoButton = add_button(l, "Info", MSG_PROJECT_INFO)
+	local ok, banner = pcall(function()
+		return LM.GUI.ImageButton("ScriptResources/Ikon/Banner", "Flowinator", false, 0, false)
+	end)
+	if ok and banner then
+		l:AddChild(banner, LM.GUI.ALIGN_LEFT)
+	else
+		add_label(l, "Flowinator")
+	end
+	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
+
+	l:PushV(LM.GUI.ALIGN_TOP)
+	d.projectStatus = labeled_value(l, "PROJECT", 330)
+	d.projectFolder = labeled_value(l, "Folder", 330)
+	d.projectNotes = labeled_value(l, "Notes", 330)
+	l:PushH()
 	add_button(l, "New Project", MSG_NEW_PROJECT)
 	add_button(l, "Select Project", MSG_OPEN_PROJECT)
+	d.infoButton = add_button(l, "Project Info", MSG_PROJECT_INFO)
 	d.settingsButton = add_button(l, "Settings", MSG_PROJECT_SETTINGS)
+	l:Pop()
+	l:Pop()
+
 	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
-	d.userStatus = add_dynamic(l, "Not logged in", 142)
+	l:PushV(LM.GUI.ALIGN_TOP)
+	add_label(l, "ACCOUNT")
+	d.userStatus = add_dynamic(l, "", 150)
+	d.roleStatus = add_dynamic(l, "", 150)
+	l:PushH()
 	d.loginButton = add_button(l, "Login", MSG_LOGIN)
 	d.logoutButton = add_button(l, "Log Out", MSG_LOGOUT)
+	l:Pop()
+	l:Pop()
 	l:Pop()
 	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
 
@@ -1075,10 +1179,15 @@ end
 
 local function build_inspector(d, l)
 	l:PushV(LM.GUI.ALIGN_TOP)
-	d.assetName = add_dynamic(l, "No item selected", VERSION_LIST_WIDTH)
-	d.assetMeta = add_dynamic(l, "", VERSION_LIST_WIDTH)
-	d.versionInfo = add_dynamic(l, "", VERSION_LIST_WIDTH)
-	d.publishCommitInfo = add_dynamic(l, "", VERSION_LIST_WIDTH)
+	l:PushH()
+	d.itemHeading = add_dynamic(l, "ASSET", 52)
+	d.assetName = add_dynamic(l, "", 154)
+	d.itemInfoButton = add_button(l, "Info", MSG_ITEM_INFO)
+	l:Pop()
+	d.workContext = labeled_value(l, "Work", 207, 52)
+	d.assetMeta = labeled_value(l, "Owner", 207, 52)
+	d.versionInfo = labeled_value(l, "Version", 207, 52)
+	d.publishCommitInfo, d.noteHeading = labeled_value(l, "Notes", 207, 52)
 	l:PushH()
 	d.previewButton = add_button(l, "Preview", MSG_SHOW_PREVIEW)
 	d.folderButton = add_button(l, "Open Folder", MSG_OPEN_FOLDER)
@@ -1144,9 +1253,13 @@ function FlowinatorDialog:HandleMessage(msg)
 	elseif msg == MSG_PROJECT_INFO then
 		local project = state.project
 		if project then
-			show_details("Project Info", {project.name or "", "Code: " .. (project.code or ""),
-				"Location: " .. project.root, "Notes: " .. (project.notes or ""), "Created: " .. (project.created or "")})
+			show_info("Project Info", {
+				{"Project", project.name}, {"Code", project.code}, {"Created", project.created},
+				{"Episodes", project.use_episodes and "Enabled" or "Disabled"}
+			}, {{"PROJECT FOLDER", project.root}, {"PROJECT NOTES", project.notes}})
 		end
+	elseif msg == MSG_ITEM_INFO then
+		d:show_item_info()
 	elseif msg == MSG_NEW_PROJECT then
 		d:new_project()
 	elseif msg == MSG_OPEN_PROJECT then
@@ -1181,12 +1294,14 @@ function FlowinatorDialog:HandleMessage(msg)
 		d:refresh()
 	elseif msg == MSG_VERSION_DETAILS then
 		local asset = d.displayed_item
-		local entry = d:selected_version_entry(asset)
+		local entry, kind = d:selected_version_entry(asset)
 		if entry then
-			local label = state.selected_version_kind == "publish" and publish_label(entry.version) or work_label(entry.version)
-			show_details("Version Details", {d.item_title or asset.name, label .. "   " .. (entry.author or "") .. "   " .. (entry.created or ""),
-				"Commit: " .. (entry.comment or ""), "File: " .. Paths.resolve(state.project.root, entry.path),
-				"Owner: " .. (asset.owner or ""), "Notes: " .. (asset.description or "")})
+			local label = kind == "publish" and publish_label(entry.version) or work_label(entry.version)
+			show_info("Version Details", {
+				{"Work item", d.item_title}, {"Version", label}, {"Author", entry.author},
+				{"Created", entry.created}, {"Owner", asset.owner}
+			}, {{"COMMIT NOTES", entry.comment}, {"FILE", Paths.resolve(state.project.root, entry.path)},
+				{asset.kind == "shot" and "SHOT NOTES" or "ASSET NOTES", asset.description}})
 		end
 	elseif msg == MSG_ASSET_SELECTED then
 		if state.refreshing_lists then return end
@@ -1292,15 +1407,15 @@ function FlowinatorDialog:require_project_admin()
 	local user_data, err = Users.load(state.project.root)
 	if err then alert(err); return nil end
 	if #(user_data.users or {}) == 0 then
-		return "__first_admin__"
+		return "__first_admin__", user_data
 	end
 	local user = self:current_user()
 	if not user then return nil end
-	if not Users.can_manage_project(state.project.root, user) then
-		alert("Project Admin access is required.")
-		return nil
+	for _, account in ipairs(user_data.users) do
+		if account.username == user and account.role == Users.ROLE_ADMIN then return user, user_data end
 	end
-	return user
+	alert("Project Admin access is required.")
+	return nil
 end
 
 -- Distinct folders with the same ID cannot safely share a selection.
@@ -1473,6 +1588,8 @@ function FlowinatorDialog:refresh_mode_buttons()
 	set_text(self.typeTitle, shots and "EPISODE" or "TYPE")
 	set_text(self.nameTitle, shots and "SEQUENCE" or "ASSET")
 	set_text(self.variantTitle, shots and "SHOT" or "VARIANT")
+	set_text(self.itemHeading, shots and "SHOT" or "ASSET")
+	call_method(self.itemInfoButton, "SetTooltip", shots and "Shot details and notes" or "Asset details and notes")
 end
 
 -- The index only provides labels and IDs. Only a verified manifest may
@@ -1635,17 +1752,19 @@ function FlowinatorDialog:logout()
 end
 
 function FlowinatorDialog:project_settings()
-	if not self:require_project_admin() then return end
-	local d = ProjectSettingsDialog:new()
-	ProjectSettingsDialog.result = nil
+	local admin, user_data = self:require_project_admin()
+	if not admin then return end
+	local d = ProjectSettingsDialog:new(user_data)
 	d:DoModal()
 	local result = ProjectSettingsDialog.result
-	ProjectSettingsDialog.dialog = nil
-	if result and result.name and result.name ~= "" then
-		local ok, updated = Project.update(state.project.root, {name = result.name, use_episodes = result.use_episodes})
+	ProjectSettingsDialog.dialog, ProjectSettingsDialog.result = nil, nil
+	if result and result.name and not result.name:find("%S") then
+		alert("Project name is required. Project changes were not saved.")
+	elseif result then
+		local ok, updated = Project.update(state.project.root, result)
 		if ok and updated then
 			state.project = updated
-			Project.remember(updated.root, updated)
+			if result.name then Project.remember(updated.root, updated) end
 			alert("Project settings saved.")
 		else
 			alert(updated or "Could not save project settings.")
@@ -2433,8 +2552,13 @@ function FlowinatorDialog:refresh_status()
 	if err then alert(err) end
 	local title = project and project.name or "No project selected"
 	if project and project.code and project.code ~= "" then title = title .. " [" .. project.code .. "]" end
-	short_text(self.projectStatus, title, 26)
-	short_text(self.userStatus, user and (user .. " / " .. Users.role_label(state.current_role)) or "Not logged in", 23)
+	short_text(self.projectStatus, title, 50)
+	show_folder(self.projectFolder, project and project.root, 50)
+	local notes = project and project.notes or ""
+	if notes == "" then notes = project and "No project notes" or "Choose New Project or Select Project." end
+	short_text(self.projectNotes, notes, 50)
+	short_text(self.userStatus, user or "Not logged in", 22)
+	set_text(self.roleStatus, user and Users.role_label(role) or "")
 	call_method(self.infoButton, "SetTooltip", project and project.root or "Project path and notes")
 	call_method(self.infoButton, "Enable", project ~= nil)
 	call_method(self.settingsButton, "Enable", project ~= nil)
@@ -2709,29 +2833,61 @@ function FlowinatorDialog:refresh_actions(asset, entry, read_error)
 	short_text(self.actionStatus, message, 44)
 end
 
+function FlowinatorDialog:show_item_info()
+	local shots = state.browser_mode == "shots"
+	local parent = shots and self:base_shot() or self:base_asset()
+	if not parent then return end
+	local fields = {{shots and "Shot" or "Asset", parent.name}}
+	if shots then
+		fields[#fields + 1] = {"Episode", episode_label(parent.episode)}
+		fields[#fields + 1] = {"Sequence", parent.sequence}
+	else
+		local variant = self:selected_variant()
+		fields[#fields + 1] = {"Asset type", parent.type}
+		fields[#fields + 1] = {"Variant", variant and variant.name}
+	end
+	fields[#fields + 1] = {"Owner", parent.owner}
+	fields[#fields + 1] = {"Created", parent.created}
+	local sections = {{shots and "SHOT NOTES" or "ASSET NOTES", parent.description}}
+	local item = self.displayed_item
+	if state.selected_work_type then fields[#fields + 1] = {"Work type", state.selected_work_type} end
+	if item then
+		fields[#fields + 1] = {"Work item", work_item_label(item)}
+		fields[#fields + 1] = {"Versions", string.format("%d work   /   %d published", #item.workfiles, #item.publishes)}
+		sections[#sections + 1] = {"WORK FOLDER", self:current_item_folder(item)}
+	end
+	show_info(shots and "Shot Info" or "Asset Info", fields, sections)
+end
+
 function FlowinatorDialog:refresh_selected_details()
 	local asset = self.displayed_item
 	local entry, kind = self:selected_version_entry(asset)
-	self.preview_selection = nil
+	self.preview_selection, self.item_title = nil, nil
 	self:refresh_actions(asset, entry, self.display_error)
+	local parent = self:base_shot() or self:base_asset()
+	call_method(self.itemInfoButton, "Enable", parent ~= nil)
+	short_text(self.assetName, parent and parent.name or self:current_empty_title(), 23)
+
+	local context = {}
+	local variant = self:selected_variant()
+	if variant and variant.name ~= "Default" then context[#context + 1] = variant.name end
+	if state.selected_work_type then context[#context + 1] = state.selected_work_type end
+	if asset then context[#context + 1] = work_item_label(asset) end
+	local work = table.concat(context, " / ")
+	short_text(self.workContext, work ~= "" and work or "-", 32)
+	local owner = parent and parent.owner or ""
+	if parent and parent.created and parent.created ~= "" then
+		owner = owner .. "   /   " .. parent.created:sub(1, 10)
+	end
+	short_text(self.assetMeta, owner ~= "" and owner or "-", 32)
+	set_text(self.noteHeading, entry and "Commit" or "Notes")
+	local notes = entry and entry.comment or (not entry and parent and parent.description)
+	short_text(self.publishCommitInfo, notes and notes ~= "" and notes or "-", 32)
 	if not asset then
-		self.item_title = nil
-		local parent = self:base_shot() or self:base_asset()
-		short_text(self.assetName, parent and parent.name or self:current_empty_title(), 40)
-		short_text(self.assetMeta, parent and ("Owner: " .. (parent.owner or "")) or "", 42)
-		short_text(self.versionInfo, "", 42)
-		short_text(self.publishCommitInfo, "", 42)
+		short_text(self.versionInfo, "-", 32)
 		return
 	end
-
-	local parts = {asset.name}
-	if asset.variant and asset.variant ~= "Default" then parts[#parts + 1] = asset.variant end
-	parts[#parts + 1] = asset.work_type
-	parts[#parts + 1] = work_item_label(asset)
-	self.item_title = table.concat(parts, " / ")
-	short_text(self.assetName, self.item_title, 41)
-	short_text(self.assetMeta, "Owner: " .. (asset.owner or "") .. "   Created: " .. (asset.created or ""), 44)
-
+	self.item_title = asset.name .. " / " .. work
 	local path, revision = selected_preview_source(asset, entry)
 	self.preview_selection = {
 		root = state.project.root, asset = asset, kind = kind, version = entry and entry.version,
@@ -2742,9 +2898,8 @@ function FlowinatorDialog:refresh_selected_details()
 		selected = kind == "publish" and publish_label(entry.version) or work_label(entry.version)
 	end
 	local latest = kind == "publish" and publish_label(Versions.latest_publish_version(asset)) or work_label(asset.latest_version)
-	local preview = path ~= "" and "Preview available" or "No preview"
-	short_text(self.versionInfo, selected .. "   Latest " .. latest .. "   " .. preview, 44)
-	short_text(self.publishCommitInfo, entry and entry.comment ~= "" and entry.comment or "No commit notes", 44)
+	local preview = path ~= "" and "Preview" or "No preview"
+	short_text(self.versionInfo, entry and (selected .. "   Latest " .. latest .. "   " .. preview) or "No versions yet", 34)
 end
 
 function FlowinatorDialog:refresh()
@@ -2763,7 +2918,7 @@ function UI.show(moho, version)
 		alert("Flowinator is already open.")
 		return
 	end
-	local dialog = FlowinatorDialog:new(moho, version or "0.9.5-dev")
+	local dialog = FlowinatorDialog:new(moho, version or "1.0.0")
 	UI.dialog = dialog
 	dialog:DoModeless()
 end

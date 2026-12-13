@@ -8,7 +8,7 @@ The project is open source and licensed under the GNU General Public License v3.
 
 Flowinator is designed to keep small and medium Moho productions organized with a predictable folder structure, JSON metadata, local users, versioned workfiles, and Live Publish files that can be imported or referenced in scenes.
 
-It is intentionally lightweight. The goal is a practical production MVP that can be extended later without locking project data into a proprietary service.
+Flowinator keeps production data in the project folder so a team can use a shared drive and open the project from different workstations.
 
 ## Features
 
@@ -27,7 +27,7 @@ It is intentionally lightweight. The goal is a practical production MVP that can
 
 ## Installation
 
-1. Download or clone this repository.
+1. Download [Flowinator 1.0](https://github.com/hasancivili/Flowinator-Moho/releases/download/v1.0.0/Flowinator-v1.0.0.zip) and extract the ZIP, or clone this repository.
 2. Open Moho Pro.
 3. Go to Moho's script installation command.
 4. Select this repository's root `Flowinator` folder.
@@ -99,12 +99,19 @@ When a new production project is created, Flowinator creates a local project str
 
 ## Browsing a shared project
 
-- **Info** shows the project path and notes. **Settings** opens the project and user controls.
+- **Project Info** displays the full project path, code, notes and episode setting. **Settings** opens the project and user controls.
 - In **Assets**, select a type and use **Find** to filter names within it. In **Shots**, choose an episode and sequence to filter shot names. **Clear** shows the whole list again. Each view remembers its own selection and filter while switching between them.
-- The **Work Item** column shows the suffix or **Default**. **Version Details** includes the full file path and commit notes.
+- The **Work Item** column shows the suffix or **Default**. Use **Info** beside an asset or shot name to see its owner and notes. Selecting a work item adds its folder and version counts. **Version Details** shows the selected version's author, commit notes and full file path.
 - Use **Refresh** to see changes from another workstation. Flowinator reads the indexes for browsing and opens individual manifests on demand. Saving a version reloads the selected work item's history under its write lock.
 - If a numbered scene is on disk but missing from the list, check that the shared folder is in sync. Select the corresponding work item and use **Recover Workfiles** to add matching versions from that folder. Recovery preserves existing entries and cannot rebuild publish history.
 - Each **Delete** button applies to its own column. In **Shots**, deleting a **Sequence** moves all its shots to Flowinator Recycle, including filtered-out shots. Use the **Shot** column to remove just one.
+
+## Project Settings
+
+- **Project Details** lets you edit the project name, notes and episode setting. Confirm the dialog to save the fields you changed. The code and folder are read-only.
+- **Create User** has its own username, password and admin access controls. The first user becomes a Project Admin. Later users start as Artists unless you grant admin access.
+- **Project Users** lists existing accounts and roles. Select a user to change their role or remove them. A project must retain at least one admin. User actions take effect immediately, even if you later discard project edits.
+- **Flowinator Recycle** contains removed project files. Emptying it permanently deletes those files.
 
 ## Development
 

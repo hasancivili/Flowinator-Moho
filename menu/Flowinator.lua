@@ -1,4 +1,4 @@
--- Flowinator MVP
+-- Flowinator
 -- Select the Flowinator folder with Moho's Install Script command, then run:
 -- Scripts > Flowinator > Flowinator
 
@@ -41,15 +41,15 @@ function Flowinator:Name()
 end
 
 function Flowinator:Version()
-	return "0.9.5-dev"
+	return "1.0.0"
 end
 
 function Flowinator:Description()
-	return "Local-first production management MVP for Moho Pro."
+	return "Manage projects, assets, shots and versions in Moho Pro."
 end
 
 function Flowinator:Creator()
-	return "Flowinator MVP"
+	return "Flowinator"
 end
 
 function Flowinator:UILabel()
