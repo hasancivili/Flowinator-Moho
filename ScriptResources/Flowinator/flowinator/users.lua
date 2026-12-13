@@ -160,7 +160,8 @@ end
 
 function Users.find(root, username)
 	if not username or username == "" then return nil end
-	local data = Users.load(root)
+	local data, err = Users.load(root)
+	if err then return nil, err end
 	for _, user in ipairs(data.users or {}) do
 		if user.username == username then
 			return user
@@ -253,11 +254,12 @@ local function delete_user(root, username, actor)
 end
 
 function Users.clear_current(root)
-	current_user = nil
-	current_root = nil
 	if root then
-		save_local_session(root, "")
+		local ok, err = save_local_session(root, "")
+		if not ok then return false, err end
 	end
+	current_user, current_root = nil, nil
+	return true
 end
 
 function Users.add(root, username, password, role)
@@ -315,26 +317,21 @@ function Users.login(root, username, password)
 end
 
 function Users.current(root)
-	if current_user and current_root == root then
-		if Users.find(root, current_user) then
-			return current_user
-		end
-		current_user = nil
-		current_root = nil
+	local username = current_root == root and current_user
+	if not username then
+		local _, session = local_session(root)
+		username = session and session.current_user
 	end
-	local _, session = local_session(root)
-	local username = session and session.current_user or ""
-	if username ~= "" and Users.find(root, username) then
-		current_user = username
-		current_root = root
-	else
-		current_user = nil
-		current_root = nil
-		if username ~= "" then
-			save_local_session(root, "")
-		end
+	if not username or username == "" then return nil end
+	local account, err = Users.find(root, username)
+	if err then return nil, nil, err end
+	if not account then
+		current_user, current_root = nil, nil
+		save_local_session(root, "")
+		return nil
 	end
-	return current_user
+	current_user, current_root = username, root
+	return username, normalize_role(account.role)
 end
 
 return Users

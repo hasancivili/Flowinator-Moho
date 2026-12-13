@@ -1,7 +1,8 @@
 local Json = {}
+local escapes = {['\\'] = '\\\\', ['"'] = '\\"', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t'}
+local unescape = {n = "\n", r = "\r", t = "\t", b = "\b", f = "\f", ['/'] = '/', ['"'] = '"', ["\\"] = "\\"}
 
 local function escape_string(s)
-	local escapes = {['\\'] = '\\\\', ['"'] = '\\"', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t'}
 	return '"' .. tostring(s):gsub('[%z\1-\31\\"]', function(c)
 		return escapes[c] or string.format("\\u%04x", c:byte())
 	end) .. '"'
@@ -91,25 +92,32 @@ function Json.decode(text)
 	local pos = text and text:sub(1, 3) == "\239\187\191" and 4 or 1
 
 	local function skip_ws()
-		while text:sub(pos, pos):match("%s") do
-			pos = pos + 1
-		end
+		pos = text:find("%S", pos) or (#text + 1)
 	end
 
 	local parse_value
 
 	local function parse_string()
 		pos = pos + 1
-		local out = {}
+		-- Most index keys and names have no escapes. Copy whole spans,
+		-- keeping the same escape and control-character validation.
+		local out
 		while pos <= #text do
+			local start = pos
+			pos = text:find('[%z\1-\31\\"]', start)
+			assert(pos, "Unterminated JSON string")
 			local c = text:sub(pos, pos)
 			if c == '"' then
+				local tail = text:sub(start, pos - 1)
 				pos = pos + 1
+				if not out then return tail end
+				out[#out + 1] = tail
 				return table.concat(out)
 			elseif c == "\\" then
+				out = out or {}
+				out[#out + 1] = text:sub(start, pos - 1)
 				local n = text:sub(pos + 1, pos + 1)
 				pos = pos + 2
-				local map = {n = "\n", r = "\r", t = "\t", b = "\b", f = "\f", ['/'] = '/', ['"'] = '"', ["\\"] = "\\"}
 				if n == "u" then
 					local function codepoint()
 						local digits = text:sub(pos, pos + 3)
@@ -128,13 +136,11 @@ function Json.decode(text)
 					assert(value < 0xDC00 or value > 0xDFFF, "Unexpected JSON low surrogate")
 					table.insert(out, utf8.char(value))
 				else
-					assert(map[n], "Invalid JSON escape")
-					table.insert(out, map[n])
+					assert(unescape[n], "Invalid JSON escape")
+					out[#out + 1] = unescape[n]
 				end
 			else
-				assert(c:byte() >= 32, "Invalid JSON control character")
-				table.insert(out, c)
-				pos = pos + 1
+				error("Invalid JSON control character")
 			end
 		end
 		error("Unterminated JSON string")

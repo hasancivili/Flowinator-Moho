@@ -530,13 +530,21 @@ local function group_shot_entries(root, entries)
 	return groups
 end
 
-function Shots.load(root)
+local function read_collection(root, browsing)
 	local index, err, _, text = load_index(root)
 	local data = {shots = {}, episodes = index.episodes or {}, sequences = index.sequences or {}, _index_text = text}
 	if err then return data, err, index end
 	local visible = {}
 	for _, group in ipairs(group_shot_entries(root, index.shots or {})) do
-		local shot, manifest_error = read_shot(group.path, group.first.id, group.alternates)
+		-- Only ambiguous paths need a manifest to resolve the index. A write
+		-- still takes the full load path, which rejects incomplete collections.
+		local shot, manifest_error
+		if browsing and not group.alternates and group.first.id and group.first.name then
+			group.first._manifest_text = nil
+			shot = group.first
+		else
+			shot, manifest_error = read_shot(group.path, group.first.id, group.alternates)
+		end
 		if shot then
 			visible[#visible + 1] = (group.alternates and group.alternates[shot.id]) or group.first
 			table.insert(data.shots, shot)
@@ -549,6 +557,19 @@ function Shots.load(root)
 	index.shots = visible
 	data._load_error = err
 	return data, err, index
+end
+
+function Shots.load(root)
+	return read_collection(root, false)
+end
+
+function Shots.browse(root)
+	local data, err, index = read_collection(root, true)
+	return data.shots, err, Shots.sequences(root, true, index)
+end
+
+function Shots.open_entry(root, entry)
+	return read_shot(manifest_path(root, entry), entry.id)
 end
 
 function Shots.save(root, data, index_only)
@@ -611,8 +632,7 @@ function Shots.branch_item(root, shot, branch, recover)
 end
 
 function Shots.reload_branch(root, item, recover)
-	local source = item._source_shot
-	local shot, err = read_shot(manifest_path(root, source), source.id)
+	local shot, err = Shots.open_entry(root, item._source_shot)
 	if not shot then return nil, err end
 	for _, branch in ipairs(shot.work_branches or {}) do
 		if branch.id == item._source_branch.id then return Shots.branch_item(root, shot, branch, recover) end

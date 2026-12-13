@@ -48,9 +48,9 @@ local MSG_DELETE_WORK_VERSION = 50048
 local MSG_REPLACE_CHARACTER = 50049
 local MSG_VERSION_DETAILS = 50053
 local MSG_RECOVER_WORKFILES = 50054
-local MSG_ASSET_TYPE_CHARACTER = 50101
-local MSG_ASSET_TYPE_PROP = 50102
-local MSG_ASSET_TYPE_ENVIRONMENT = 50103
+local MSG_PROJECT_INFO = 50055
+local MSG_FILTER = 50056
+local MSG_CLEAR_FILTER = 50057
 local MSG_PROJECT_DIALOG_BROWSE_LOCATION = 50201
 local MSG_PROJECT_DIALOG_BROWSE_ROOT = 50202
 local MSG_SETTINGS_ADD_USER = 50301
@@ -73,10 +73,8 @@ local MSG_SEQUENCE_ANIMATION = 50522
 local MSG_SEQUENCE_FX = 50523
 local MSG_DYNAMIC_TYPE_BASE = 51000
 
--- Keep the fixed native Moho dialog compact while leaving a small gutter after actions.
-local BROWSER_LIST_WIDTH = 100
-local CURRENT_PROJECT_TEXT_WIDTH = 320
-local VERSION_LIST_WIDTH = 260
+local BROWSER_LIST_HEIGHT = 334
+local VERSION_LIST_WIDTH = 268
 
 local state = {
 	project = nil,
@@ -117,7 +115,7 @@ local RESOURCE_DIR = MODULE_DIR:gsub("flowinator[/\\]?$", "")
 local PREVIEW_CACHE_DIR = Paths.join(RESOURCE_DIR, "preview_cache")
 local PREVIEW_RESOURCE_PREFIX = "ScriptResources/Flowinator/preview_cache/"
 local EMPTY_PREVIEW_RESOURCE = PREVIEW_RESOURCE_PREFIX .. "empty"
-local text_cache = {}
+local text_cache = setmetatable({}, {__mode = "k"})
 local preview_cache_ready = false
 
 local function alert(text, line2, line3)
@@ -166,18 +164,6 @@ local function set_text(control, value)
 	end
 end
 
-local function set_button_label(button, value)
-	if not button then return end
-	value = value or ""
-	if type(button.SetLabel) == "function" then
-		pcall(function() button:SetLabel(value) end)
-	elseif type(button.SetText) == "function" then
-		pcall(function() button:SetText(value) end)
-	elseif type(button.SetValue) == "function" then
-		pcall(function() button:SetValue(value) end)
-	end
-end
-
 local function add_label(layout, text)
 	layout:AddChild(LM.GUI.StaticText(text), LM.GUI.ALIGN_LEFT)
 end
@@ -199,12 +185,9 @@ local function add_small_button(layout, label, msg)
 end
 
 local function call_method(obj, name, ...)
-	if obj and type(obj[name]) == "function" then
-		local args = {...}
-		local unpack_args = unpack or table.unpack
-		local ok, result = pcall(function()
-			return obj[name](obj, unpack_args(args))
-		end)
+	local method = obj and obj[name]
+	if type(method) == "function" then
+		local ok, result = pcall(method, obj, ...)
 		if ok then return result end
 	end
 	return nil
@@ -251,26 +234,6 @@ local function add_edit(layout, label, default, width)
 	return edit
 end
 
-local function add_checkbox(layout, label, checked, msg)
-	local edit = LM.GUI.TextControl(60, checked and "yes" or "no", 0, LM.GUI.FIELD_TEXT)
-	layout:AddChild(LM.GUI.StaticText(label .. " (yes/no)"), LM.GUI.ALIGN_LEFT)
-	layout:AddChild(edit, LM.GUI.ALIGN_LEFT)
-	return edit
-end
-
-local function bool_value(control)
-	if not control then return false end
-	if type(control.Value) == "function" then
-		local ok, value = pcall(function() return control:Value() end)
-		if ok then
-			if type(value) == "boolean" then return value end
-			return tostring(value):lower() == "true" or tostring(value):lower() == "yes" or tostring(value) == "1"
-		end
-	end
-	local text = text_value(control):lower()
-	return text == "true" or text == "yes" or text == "1" or text == "on"
-end
-
 local function split_csv(text)
 	local out = {}
 	for part in tostring(text or ""):gmatch("[^,]+") do
@@ -282,8 +245,8 @@ end
 
 local function clear_text_list(list)
 	if not list or type(list.CountItems) ~= "function" then return end
-	while list:CountItems() > 0 do
-		call_method(list, "RemoveItem", 0, false)
+	for i = list:CountItems() - 1, 0, -1 do
+		list:RemoveItem(i, false)
 	end
 end
 
@@ -323,8 +286,8 @@ end
 local function clip(value, size)
 	local text = tostring(value or "")
 	local limit = utf8.offset(text, size + 1)
-	if not limit then return text end
-	return text:sub(1, utf8.offset(text, size) - 1) .. "..."
+	if not limit or limit > #text then return text end
+	return text:sub(1, utf8.offset(text, size - 2) - 1) .. "..."
 end
 
 local function show_details(title, lines)
@@ -363,18 +326,6 @@ local function version_row(entry, prefix, live_entry)
 	return version .. "  " .. clip(entry.author, 22) .. live
 end
 
-local function add_banner(layout)
-	if LM and LM.GUI and type(LM.GUI.ImageButton) == "function" then
-		local ok, banner = pcall(function()
-			return LM.GUI.ImageButton("ScriptResources/Ikon/Banner", "Flowinator", false, 0, false)
-		end)
-		if ok and banner then
-			layout:AddChild(banner, LM.GUI.ALIGN_LEFT)
-			return
-		end
-	end
-end
-
 local function episode_label(episode)
 	return episode and episode ~= "" and episode or "Default"
 end
@@ -383,29 +334,16 @@ local function selected_episode_value()
 	return state.selected_episode == "Default" and "" or (state.selected_episode or "")
 end
 
-local function asset_table_row(name)
-	return name:upper()
+local function work_item_label(branch)
+	local name = branch.work_item
+	if not name or name == "" or name == "Default Work Item" then return "Default" end
+	return name
 end
 
-local function work_item_label(item, branch)
-	if not item or not branch then return "" end
-	local latest = branch.workfiles and branch.workfiles[#branch.workfiles] or nil
-	local path = latest and latest.path or ""
-	local file = path:match("[^/\\]+$") or ""
-	if file ~= "" then
-		file = file:gsub("%.moho$", "")
-		file = file:gsub("_V%d%d%d%d$", ""):gsub("_V%d%d%d$", "")
-		return file
-	end
-	local parts = {item.safe_name or Paths.safe_name(item.name)}
-	if item.variant and item.variant ~= "Default" and item.variant ~= "Default Variant" then
-		table.insert(parts, Paths.safe_name(item.variant))
-	end
-	table.insert(parts, Paths.safe_name(branch.work_type or "Work"))
-	if branch.work_item and branch.work_item ~= "Default" and branch.work_item ~= "Default Work Item" then
-		table.insert(parts, Paths.safe_name(branch.work_item))
-	end
-	return table.concat(parts, "_")
+local function short_text(control, value, width)
+	value = tostring(value or "")
+	set_text(control, clip(value:gsub("%s+", " "), width))
+	call_method(control, "SetTooltip", value)
 end
 
 local function resolve_preview_path(root, path)
@@ -524,18 +462,15 @@ function ProjectDialog:refresh_recent_projects()
 	clear_text_list(self.recentProjectList)
 	ProjectDialog.recent_rows = {}
 	local seen = {}
-	for _, root in ipairs(Project.local_state().recent_projects or {}) do
+	local recent = Project.local_state()
+	local labels = recent.project_labels or {}
+	for _, root in ipairs(recent.recent_projects or {}) do
 		if root and root ~= "" and not seen[root] then
 			seen[root] = true
-			local project = Project.open(root)
-			if project then
-				local label = project.name or "Untitled"
-				if project.code and project.code ~= "" then
-					label = label .. " [" .. project.code .. "]"
-				end
-				table.insert(ProjectDialog.recent_rows, {root = root, label = label})
-				call_method(self.recentProjectList, "AddItem", label, false)
-			end
+			-- Avoid contacting offline network shares just to open the picker.
+			local label = labels[root] and (labels[root] .. "    " .. root) or root
+			table.insert(ProjectDialog.recent_rows, {root = root, label = label})
+			call_method(self.recentProjectList, "AddItem", label, false)
 		end
 	end
 	call_method(self.recentProjectList, "Redraw")
@@ -613,11 +548,12 @@ end
 
 local function refresh_settings_users(d)
 	clear_text_list(d.usersList)
+	ProjectSettingsDialog.user_rows = {}
 	if not state.project or not state.project.root then
 		return
 	end
-	local data = Users.load(state.project.root)
-	ProjectSettingsDialog.user_rows = {}
+	local data, err = Users.load(state.project.root)
+	if err then alert(err); return end
 	for _, user in ipairs(data.users or {}) do
 		local role = Users.role_label(user.role)
 		table.insert(ProjectSettingsDialog.user_rows, {username = user.username or "", role = user.role})
@@ -642,11 +578,11 @@ function ProjectSettingsDialog:new()
 	l:PushH()
 	l:PushV(LM.GUI.ALIGN_TOP)
 	add_label(l, "PROJECT")
-	d.name = add_edit(l, "Project Name", project.name or "", 300)
+	d.name = add_edit(l, "Project Name", project.name or "", 246)
 	add_label(l, "Project Code")
-	add_dynamic(l, project.code or "", 300)
+	add_dynamic(l, project.code or "", 246)
 	add_label(l, "Project Location")
-	add_dynamic(l, project.root or "", 340)
+	short_text(add_dynamic(l, "", 246), project.root, 38)
 	ProjectSettingsDialog.use_episodes = project.use_episodes and true or false
 	-- SimpleDialog supplies the lower-right buttons. These calls are harmless on
 	-- older Moho builds that do not expose label setters.
@@ -659,6 +595,10 @@ function ProjectSettingsDialog:new()
 	d.useEpisodesStatus = add_dynamic(l, settings_episode_status(), 160)
 	l:Pop()
 	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
+	add_button(l, "Empty Flowinator Recycle", MSG_SETTINGS_EMPTY_RECYCLE)
+	l:Pop()
+	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
+	l:PushV(LM.GUI.ALIGN_TOP)
 	add_label(l, "USERS")
 	d.usersList = LM.GUI.TextList(420, 120, MSG_SETTINGS_USER_SELECTED)
 	l:AddChild(d.usersList, LM.GUI.ALIGN_FILL)
@@ -677,14 +617,6 @@ function ProjectSettingsDialog:new()
 	add_button(l, "Set Role", MSG_SETTINGS_SET_USER_ROLE)
 	add_button(l, "Delete User", MSG_SETTINGS_DELETE_USER)
 	l:Pop()
-	add_button(l, "Empty Flowinator Recycle", MSG_SETTINGS_EMPTY_RECYCLE)
-	l:Pop()
-	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
-	l:PushV(LM.GUI.ALIGN_TOP)
-	add_label(l, "CURRENT PROJECT")
-	add_dynamic(l, project.name or "Untitled", 260)
-	add_dynamic(l, project.code or "", 260)
-	add_dynamic(l, project.root or "", 360)
 	l:Pop()
 	l:Pop()
 	refresh_settings_users(d)
@@ -697,12 +629,13 @@ function ProjectSettingsDialog:HandleMessage(msg)
 		local ok, err = Users.add(state.project.root, text_value(d.username), text_value(d.password), ProjectSettingsDialog.selected_role)
 		alert(ok and "User added." or err)
 		if ok then
+			text_cache[d.username], text_cache[d.password] = nil, nil
 			set_text(d.username, "")
 			set_text(d.password, "")
 			refresh_settings_users(d)
 		end
 	elseif msg == MSG_SETTINGS_DELETE_USER then
-		local index = call_method(d.usersList, "SelItem") or 0
+		local index = call_method(d.usersList, "SelItem") or -1
 		local row = ProjectSettingsDialog.user_rows and ProjectSettingsDialog.user_rows[index + 1]
 		if not row or not row.username or row.username == "" then
 			alert("Select a user first.")
@@ -732,14 +665,14 @@ function ProjectSettingsDialog:HandleMessage(msg)
 		ProjectSettingsDialog.selected_role = Users.ROLE_ARTIST
 		set_text(d.roleStatus, settings_role_status())
 	elseif msg == MSG_SETTINGS_USER_SELECTED then
-		local index = call_method(d.usersList, "SelItem") or 0
+		local index = call_method(d.usersList, "SelItem") or -1
 		local row = ProjectSettingsDialog.user_rows and ProjectSettingsDialog.user_rows[index + 1]
 		if row then
 			ProjectSettingsDialog.selected_role = row.role or Users.ROLE_ARTIST
 			set_text(d.roleStatus, settings_role_status())
 		end
 	elseif msg == MSG_SETTINGS_SET_USER_ROLE then
-		local index = call_method(d.usersList, "SelItem") or 0
+		local index = call_method(d.usersList, "SelItem") or -1
 		local row = ProjectSettingsDialog.user_rows and ProjectSettingsDialog.user_rows[index + 1]
 		if not row or not row.username or row.username == "" then
 			alert("Select a user first.")
@@ -755,8 +688,8 @@ function ProjectSettingsDialog:HandleMessage(msg)
 			"This action cannot be undone."
 		)
 		if confirmed then
-			Recycle.clear(state.project.root)
-			alert("Flowinator Recycle emptied.")
+			local ok, err = Recycle.clear(state.project.root)
+			alert(ok and "Flowinator Recycle emptied." or err)
 		end
 	end
 end
@@ -974,25 +907,9 @@ function AssetDialog:new()
 	AssetDialog.dialog = d
 	AssetDialog.result = nil
 
-	local types = {"Character", "Prop", "Environment"}
-	if state.project and state.project.root then
-		local seen = {Character = true, Prop = true, Environment = true}
-		local custom = Assets.load_custom_types(state.project.root)
-		for _, type_name in ipairs(custom.types or {}) do
-			if type_name and type_name ~= "" and not seen[type_name] then
-				seen[type_name] = true
-				table.insert(types, type_name)
-			end
-		end
-		for _, asset in ipairs(state.assets or {}) do
-			if asset.type and asset.type ~= "" and not seen[asset.type] then
-				seen[asset.type] = true
-				table.insert(types, asset.type)
-			end
-		end
-	end
+	local types = state.asset_types or {}
 	AssetDialog.available_types = types
-	AssetDialog.asset_type = types[1] or "Character"
+	AssetDialog.asset_type = state.selected_type or types[1] or "Character"
 	AssetDialog.draw_selected = true
 	AssetDialog.rig_selected = true
 	AssetDialog.fx_selected = false
@@ -1000,11 +917,11 @@ function AssetDialog:new()
 	local l = d:GetLayout()
 	d.name = add_edit(l, "Asset Name", "", 260)
 	add_label(l, "Type")
-	l:PushH()
 	for i, type_name in ipairs(types) do
+		if (i - 1) % 4 == 0 then l:PushH() end
 		add_button(l, type_name, MSG_DYNAMIC_TYPE_BASE + i)
+		if i % 4 == 0 or i == #types then l:Pop() end
 	end
-	l:Pop()
 	d.type_label = add_dynamic(l, "Selected Type: " .. AssetDialog.asset_type, 260)
 	add_label(l, "Work Types")
 	l:PushH()
@@ -1019,7 +936,7 @@ end
 
 function AssetDialog:HandleMessage(msg)
 	local d = AssetDialog.dialog or self
-	if msg >= MSG_DYNAMIC_TYPE_BASE and msg < MSG_DYNAMIC_TYPE_BASE + 100 then
+	if msg > MSG_DYNAMIC_TYPE_BASE and msg <= MSG_DYNAMIC_TYPE_BASE + #AssetDialog.available_types then
 		local index = msg - MSG_DYNAMIC_TYPE_BASE
 		local selected = AssetDialog.available_types[index]
 		if selected then
@@ -1074,10 +991,7 @@ local function ask_commit(title)
 	local d = CommitDialog:new(title)
 	CommitDialog.result = nil
 	d:DoModal()
-	if CommitDialog.result ~= nil then
-		return CommitDialog.result
-	end
-	return text_value(d.commit)
+	return CommitDialog.result
 end
 
 local CharacterReplacementDialog = {}
@@ -1116,164 +1030,108 @@ end
 
 local FlowinatorDialog = {}
 
-function FlowinatorDialog:new(moho)
-	local d = LM.GUI.SimpleDialog("Flowinator v0.9.4", FlowinatorDialog)
-	bind_methods(d, FlowinatorDialog)
-	FlowinatorDialog.dialog = d
-	d.moho = moho
-	d.preview_resources = {}
-	d:load_last_project()
-	local l = d:GetLayout()
+local function browser_column(layout, title, width, select_msg, add_msg, delete_msg)
+	layout:PushV(LM.GUI.ALIGN_TOP)
+	local heading = add_dynamic(layout, title, width)
+	local list = LM.GUI.TextList(width, BROWSER_LIST_HEIGHT, select_msg)
+	layout:AddChild(list, LM.GUI.ALIGN_FILL)
+	layout:PushH()
+	local create = add_small_button(layout, "Add", add_msg)
+	local remove = add_small_button(layout, "Delete", delete_msg)
+	layout:Pop()
+	layout:Pop()
+	layout:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
+	return heading, list, create, remove
+end
 
+local function build_toolbar(d, l)
 	l:PushH()
-	l:PushV(LM.GUI.ALIGN_TOP)
-	add_banner(l)
-	l:Pop()
-	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
-
-	l:PushV(LM.GUI.ALIGN_TOP)
-	add_label(l, "PROJECT")
+	d.projectStatus = add_dynamic(l, "No project selected", 168)
+	d.infoButton = add_button(l, "Info", MSG_PROJECT_INFO)
 	add_button(l, "New Project", MSG_NEW_PROJECT)
 	add_button(l, "Select Project", MSG_OPEN_PROJECT)
-	l:Pop()
-
+	d.settingsButton = add_button(l, "Settings", MSG_PROJECT_SETTINGS)
 	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
-
-	l:PushV(LM.GUI.ALIGN_TOP)
-	add_label(l, "CURRENT PROJECT")
-	l:PushH()
-	l:PushV(LM.GUI.ALIGN_TOP)
-	d.projectStatus = add_dynamic(l, "No project selected", CURRENT_PROJECT_TEXT_WIDTH)
-	d.projectPath = add_dynamic(l, "", CURRENT_PROJECT_TEXT_WIDTH)
-	d.projectNotes = add_dynamic(l, "", CURRENT_PROJECT_TEXT_WIDTH)
+	d.userStatus = add_dynamic(l, "Not logged in", 142)
+	d.loginButton = add_button(l, "Login", MSG_LOGIN)
+	d.logoutButton = add_button(l, "Log Out", MSG_LOGOUT)
 	l:Pop()
-	l:PushV(LM.GUI.ALIGN_TOP)
-	local settingsBtn = LM.GUI.Button("Project Settings", MSG_PROJECT_SETTINGS)
-	l:AddChild(settingsBtn, LM.GUI.ALIGN_RIGHT)
-	add_button(l, "Refresh", MSG_REFRESH)
-	l:Pop()
-	l:Pop()
-	l:Pop()
-
-	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
-
-	l:PushV(LM.GUI.ALIGN_TOP)
-	add_label(l, "USER")
-	d.userStatus = add_dynamic(l, "User: not logged in", 180)
-	l:PushH()
-	add_button(l, "Login", MSG_LOGIN)
-	add_button(l, "Log Out", MSG_LOGOUT)
-	l:Pop()
-	l:Pop()
-	l:Pop()
-
 	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
 
-	l:PushH()
-
-	l:PushV(LM.GUI.ALIGN_TOP)
-	d.typeTitle = add_dynamic(l, "TYPE", BROWSER_LIST_WIDTH)
 	l:PushH()
 	d.assetsModeButton = add_button(l, "Assets", MSG_MODE_ASSETS)
 	d.shotsModeButton = add_button(l, "Shots", MSG_MODE_SHOTS)
-	l:Pop()
-	d.modeStatus = add_dynamic(l, "Mode: Assets", BROWSER_LIST_WIDTH)
-	d.typeList = LM.GUI.TextList(BROWSER_LIST_WIDTH, 300, MSG_TYPE_SELECTED)
-	l:AddChild(d.typeList, LM.GUI.ALIGN_FILL)
-	l:PushH()
-	d.addTypeButton = add_small_button(l, "Add", MSG_ADD_TYPE)
-	add_button(l, "Delete", MSG_DELETE_TYPE)
-	l:Pop()
-	l:Pop()
-
+	d.refreshButton = add_button(l, "Refresh", MSG_REFRESH)
 	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
-
-	l:PushV(LM.GUI.ALIGN_TOP)
-	d.nameTitle = add_dynamic(l, "NAME", BROWSER_LIST_WIDTH)
-	l:PushH()
-	d.createItemButton = add_small_button(l, "Add", MSG_CREATE_ASSET)
-	add_small_button(l, "Delete", MSG_DELETE_ITEM)
-	l:Pop()
-	d.assetList = LM.GUI.TextList(BROWSER_LIST_WIDTH, 300, MSG_ASSET_SELECTED)
-	l:AddChild(d.assetList, LM.GUI.ALIGN_FILL)
-	l:Pop()
-
-	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
-
-	l:PushV(LM.GUI.ALIGN_TOP)
-	d.variantTitle = add_dynamic(l, "VARIANT", BROWSER_LIST_WIDTH)
-	l:PushH()
-	add_small_button(l, "Add", MSG_ADD_VARIANT)
-	add_small_button(l, "Delete", MSG_DELETE_VARIANT)
-	l:Pop()
-	d.variantList = LM.GUI.TextList(BROWSER_LIST_WIDTH, 300, MSG_VARIANT_SELECTED)
-	l:AddChild(d.variantList, LM.GUI.ALIGN_FILL)
-	l:Pop()
-
-	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
-
-	l:PushV(LM.GUI.ALIGN_TOP)
-	add_label(l, "WORK TYPE")
-	l:PushH()
-	add_small_button(l, "Add", MSG_ADD_WORK_TYPE)
-	add_small_button(l, "Delete", MSG_DELETE_WORK_TYPE)
-	l:Pop()
-	d.workTypeList = LM.GUI.TextList(BROWSER_LIST_WIDTH, 300, MSG_WORK_TYPE_SELECTED)
-	l:AddChild(d.workTypeList, LM.GUI.ALIGN_FILL)
-	l:Pop()
-	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
-	l:PushV(LM.GUI.ALIGN_TOP)
-	add_label(l, "WORK ITEM")
-	l:PushH()
-	add_small_button(l, "Add", MSG_ADD_WORK_ITEM)
-	add_small_button(l, "Delete", MSG_DELETE_WORK_ITEM)
-	l:Pop()
-	d.workItemList = LM.GUI.TextList(BROWSER_LIST_WIDTH, 300, MSG_WORK_ITEM_SELECTED)
-	l:AddChild(d.workItemList, LM.GUI.ALIGN_FILL)
-	l:Pop()
-
-	l:AddChild(LM.GUI.Divider(true), LM.GUI.ALIGN_FILL)
-
-	l:PushV(LM.GUI.ALIGN_TOP)
-	d.detailsTitle = add_dynamic(l, "Asset Details", 250)
-	d.assetName = add_dynamic(l, "No asset selected", 250)
-	d.assetMeta = add_dynamic(l, "", 250)
-	d.versionInfo = add_dynamic(l, "Selected: none", 250)
-	d.publishCommitInfo = add_dynamic(l, "", 250)
-	d.previewInfo = add_dynamic(l, "Preview: none", 240)
-	l:PushH()
-	d.previewButton = add_button(l, "Show Preview", MSG_SHOW_PREVIEW)
-	d.folderButton = add_button(l, "Open Folder", MSG_OPEN_FOLDER)
+	d.filterLabel = add_dynamic(l, "Asset name", 78)
+	d.filterText = LM.GUI.TextControl(142, state.filter or "", MSG_FILTER, LM.GUI.FIELD_TEXT)
+	l:AddChild(d.filterText, LM.GUI.ALIGN_LEFT)
+	d.filterButton = add_button(l, "Find", MSG_FILTER)
+	d.clearFilterButton = add_button(l, "Clear", MSG_CLEAR_FILTER)
+	d.matchCount = add_dynamic(l, "", 136)
 	l:Pop()
 	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
+end
+
+local function build_inspector(d, l)
+	l:PushV(LM.GUI.ALIGN_TOP)
+	d.assetName = add_dynamic(l, "No item selected", VERSION_LIST_WIDTH)
+	d.assetMeta = add_dynamic(l, "", VERSION_LIST_WIDTH)
+	d.versionInfo = add_dynamic(l, "", VERSION_LIST_WIDTH)
+	d.publishCommitInfo = add_dynamic(l, "", VERSION_LIST_WIDTH)
+	l:PushH()
+	d.previewButton = add_button(l, "Preview", MSG_SHOW_PREVIEW)
+	d.folderButton = add_button(l, "Open Folder", MSG_OPEN_FOLDER)
 	d.versionDetailsButton = add_button(l, "Version Details", MSG_VERSION_DETAILS)
-	d.actionStatus = add_dynamic(l, "", 270)
-	add_label(l, "WORK VERSIONS")
-	d.workVersionList = LM.GUI.TextList(VERSION_LIST_WIDTH, 95, MSG_WORK_VERSION_SELECTED)
+	l:Pop()
+	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
+	d.workHeading = add_dynamic(l, "WORK VERSIONS", VERSION_LIST_WIDTH)
+	d.workVersionList = LM.GUI.TextList(VERSION_LIST_WIDTH, 76, MSG_WORK_VERSION_SELECTED)
 	l:AddChild(d.workVersionList, LM.GUI.ALIGN_FILL)
 	l:PushH()
 	d.loadButton = add_button(l, "Load", MSG_LOAD_VERSION)
 	d.deleteVersionButton = add_button(l, "Delete", MSG_DELETE_WORK_VERSION)
 	d.recoverButton = add_button(l, "Recover Workfiles", MSG_RECOVER_WORKFILES)
 	l:Pop()
-	add_label(l, "PUBLISH VERSIONS")
-	d.publishVersionList = LM.GUI.TextList(VERSION_LIST_WIDTH, 75, MSG_PUBLISH_VERSION_SELECTED)
+	d.publishHeading = add_dynamic(l, "PUBLISH VERSIONS", VERSION_LIST_WIDTH)
+	d.publishVersionList = LM.GUI.TextList(VERSION_LIST_WIDTH, 58, MSG_PUBLISH_VERSION_SELECTED)
 	l:AddChild(d.publishVersionList, LM.GUI.ALIGN_FILL)
 	l:PushH()
 	d.importLiveButton = add_button(l, "Import Live", MSG_IMPORT_LIVE)
 	d.referenceLiveButton = add_button(l, "Reference Live", MSG_REFERENCE_LIVE)
 	d.replaceButton = add_button(l, "Replace", MSG_REPLACE_CHARACTER)
 	l:Pop()
-	-- Keep the versioning actions visually separate from browsing controls.
 	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
+	d.actionStatus = add_dynamic(l, "", VERSION_LIST_WIDTH)
 	l:PushH()
 	d.createWorkButton = add_button(l, "Create Workfile", MSG_CREATE_WORKFILE)
 	d.saveVersionButton = add_button(l, "Save New Version", MSG_SAVE_VERSION)
 	d.publishButton = add_button(l, "Publish", MSG_PUBLISH_VERSION)
 	l:Pop()
-	l:AddChild(LM.GUI.Divider(false), LM.GUI.ALIGN_FILL)
 	l:Pop()
+end
 
+function FlowinatorDialog:new(moho, version)
+	local d = LM.GUI.SimpleDialog("Flowinator v" .. version, FlowinatorDialog)
+	bind_methods(d, FlowinatorDialog)
+	FlowinatorDialog.dialog = d
+	d.moho = moho
+	d.preview_resources = {}
+	d:load_last_project()
+	local l = d:GetLayout()
+	build_toolbar(d, l)
+	l:PushH()
+	d.typeTitle, d.typeList, d.addTypeButton, d.deleteTypeButton =
+		browser_column(l, "TYPE", 108, MSG_TYPE_SELECTED, MSG_ADD_TYPE, MSG_DELETE_TYPE)
+	d.nameTitle, d.assetList, d.createItemButton, d.deleteItemButton =
+		browser_column(l, "NAME", 128, MSG_ASSET_SELECTED, MSG_CREATE_ASSET, MSG_DELETE_ITEM)
+	d.variantTitle, d.variantList, d.addVariantButton, d.deleteVariantButton =
+		browser_column(l, "VARIANT", 100, MSG_VARIANT_SELECTED, MSG_ADD_VARIANT, MSG_DELETE_VARIANT)
+	d.workTypeTitle, d.workTypeList, d.addWorkTypeButton, d.deleteWorkTypeButton =
+		browser_column(l, "WORK TYPE", 100, MSG_WORK_TYPE_SELECTED, MSG_ADD_WORK_TYPE, MSG_DELETE_WORK_TYPE)
+	d.workItemTitle, d.workItemList, d.addWorkItemButton, d.deleteWorkItemButton =
+		browser_column(l, "WORK ITEM", 106, MSG_WORK_ITEM_SELECTED, MSG_ADD_WORK_ITEM, MSG_DELETE_WORK_ITEM)
+	build_inspector(d, l)
 	l:Pop()
 	d:refresh()
 	return d
@@ -1281,7 +1139,15 @@ end
 
 function FlowinatorDialog:HandleMessage(msg)
 	local d = FlowinatorDialog.dialog or self
-	if msg == MSG_NEW_PROJECT then
+	if msg == MSG_FILTER or msg == MSG_CLEAR_FILTER then
+		if not d.changing_filter and not state.refreshing_lists then d:apply_filter(msg == MSG_CLEAR_FILTER) end
+	elseif msg == MSG_PROJECT_INFO then
+		local project = state.project
+		if project then
+			show_details("Project Info", {project.name or "", "Code: " .. (project.code or ""),
+				"Location: " .. project.root, "Notes: " .. (project.notes or ""), "Created: " .. (project.created or "")})
+		end
+	elseif msg == MSG_NEW_PROJECT then
 		d:new_project()
 	elseif msg == MSG_OPEN_PROJECT then
 		d:open_project()
@@ -1305,15 +1171,23 @@ function FlowinatorDialog:HandleMessage(msg)
 	elseif msg == MSG_MODE_SHOTS then
 		d:set_browser_mode("shots")
 	elseif msg == MSG_REFRESH then
+		if not state.project then return end
+		local project, err = Project.open(state.project.root)
+		if not project then alert(err); return end
+		state.project = project
 		d.preview_resources = {}
 		state.loaded_modes = {}
 		d:reload_assets()
 		d:refresh()
 	elseif msg == MSG_VERSION_DETAILS then
-		local asset, read_error = d:current_item()
-		if read_error then alert(read_error); return end
+		local asset = d.displayed_item
 		local entry = d:selected_version_entry(asset)
-		if entry then show_details("Version Details", {entry.comment or "", Paths.resolve(state.project.root, entry.path), entry.author or ""}) end
+		if entry then
+			local label = state.selected_version_kind == "publish" and publish_label(entry.version) or work_label(entry.version)
+			show_details("Version Details", {d.item_title or asset.name, label .. "   " .. (entry.author or "") .. "   " .. (entry.created or ""),
+				"Commit: " .. (entry.comment or ""), "File: " .. Paths.resolve(state.project.root, entry.path),
+				"Owner: " .. (asset.owner or ""), "Notes: " .. (asset.description or "")})
+		end
 	elseif msg == MSG_ASSET_SELECTED then
 		if state.refreshing_lists then return end
 		d:select_asset_from_list()
@@ -1378,16 +1252,16 @@ function FlowinatorDialog:UpdateWidgets()
 end
 
 function FlowinatorDialog:OnClose()
-	UI.dialog = nil
+	FlowinatorDialog.dialog, UI.dialog = nil, nil
 end
 
 function FlowinatorDialog:OnOK()
 	-- Moho routes the modeless window's X button through OnOK.
-	UI.dialog = nil
+	FlowinatorDialog.dialog, UI.dialog = nil, nil
 end
 
 function FlowinatorDialog:OnCancel()
-	UI.dialog = nil
+	FlowinatorDialog.dialog, UI.dialog = nil, nil
 end
 
 function FlowinatorDialog:require_project()
@@ -1415,7 +1289,8 @@ end
 function FlowinatorDialog:require_project_admin()
 	if not self:require_project() then return nil end
 	-- A new project has no session yet; its first account is always an admin.
-	local user_data = Users.load(state.project.root)
+	local user_data, err = Users.load(state.project.root)
+	if err then alert(err); return nil end
 	if #(user_data.users or {}) == 0 then
 		return "__first_admin__"
 	end
@@ -1428,21 +1303,28 @@ function FlowinatorDialog:require_project_admin()
 	return user
 end
 
+-- Distinct folders with the same ID cannot safely share a selection.
+-- Selecting either row must not open the other folder's work history.
+local function index_item(by_id, item)
+	if by_id[item.id] == nil then
+		by_id[item.id] = item
+	else
+		by_id[item.id] = false
+	end
+end
+
 function FlowinatorDialog:reload_assets()
 	-- Only load the collection that is visible.
 	if not state.project then return end
 	local root = state.project.root
 	local err
 	if state.browser_mode == "shots" then
-		local data, index
-		data, err, index = Shots.load(root)
-		state.shots = data.shots
-		state.shot_sequences = Shots.sequences(root, true, index)
+		state.shots, err, state.shot_sequences = Shots.browse(root)
 		state.shots_by_id = {}
 		state.shots_by_sequence = {}
 		-- The shot index appends new entries. Keep that order within each sequence.
 		for _, shot in ipairs(state.shots) do
-			state.shots_by_id[shot.id] = shot
+			index_item(state.shots_by_id, shot)
 			local episode = episode_label(shot.episode)
 			local sequences = state.shots_by_sequence[episode] or {}
 			state.shots_by_sequence[episode] = sequences
@@ -1451,9 +1333,9 @@ function FlowinatorDialog:reload_assets()
 			table.insert(sequences[key], shot)
 		end
 	else
-		state.assets, err = Assets.list(root)
+		state.assets, err, state.asset_types = Assets.browse(root)
 		state.assets_by_id = {}
-		for _, asset in ipairs(state.assets) do state.assets_by_id[asset.id] = asset end
+		for _, asset in ipairs(state.assets) do index_item(state.assets_by_id, asset) end
 	end
 	state.loaded_modes = state.loaded_modes or {}
 	state.loaded_modes[state.browser_mode] = not err
@@ -1461,13 +1343,14 @@ function FlowinatorDialog:reload_assets()
 end
 
 function FlowinatorDialog:load_last_project()
+	state.loaded_modes = {}
 	if state.project then
+		self:reload_assets()
 		return
 	end
 	local project = Project.open_last()
 	if project then
 		state.project = project
-		state.current_user = Users.current(project.root)
 		state.selected_type = nil
 		self:reset_selection()
 		self:reload_assets()
@@ -1485,49 +1368,15 @@ function FlowinatorDialog:activate_project(root, project)
 	state.project = project
 	self.preview_selection = nil
 	self.preview_resources = {}
+	state.mode_selections = {}
+	self:reset_filter()
 	state.loaded_modes = {}
-	Project.remember(root)
-	state.current_user = Users.current(root)
+	Project.remember(root, project)
 	state.selected_type = nil
 	self:reset_selection()
 	self:reload_assets()
 	self:refresh()
 	return true
-end
-
-function FlowinatorDialog:ensure_default_selection()
-	if not state.project then
-		return
-	end
-	if state.browser_mode == "shots" then
-		if (not state.selected_shot_id or not state.shots_by_id[state.selected_shot_id]) and #state.shots > 0 then
-			state.selected_shot_id = state.shots[1].id
-			state.selected_work_branch_id = nil
-			state.selected_work_version = nil
-			state.selected_publish_version = nil
-			state.selected_version_kind = "work"
-		end
-	else
-		if (not state.selected_asset_id or not state.assets_by_id[state.selected_asset_id]) and #state.assets > 0 then
-			state.selected_asset_id = state.assets[1].id
-			state.selected_variant_id = nil
-			state.selected_work_branch_id = nil
-			state.selected_work_version = nil
-			state.selected_publish_version = nil
-			state.selected_version_kind = "work"
-		end
-	end
-	local asset = self:selected_asset()
-	if asset then
-		local workfiles = asset.workfiles or {}
-		if #workfiles > 0 and not state.selected_work_version then
-			state.selected_work_version = workfiles[#workfiles].version
-		end
-		local publishes = asset.publishes or {}
-		if #publishes > 0 and not state.selected_publish_version then
-			state.selected_publish_version = publishes[#publishes].version
-		end
-	end
 end
 
 function FlowinatorDialog:reset_version_selection()
@@ -1571,41 +1420,85 @@ function FlowinatorDialog:replace_shot_in_state(shot)
 	state.shots_by_id[shot.id] = shot
 end
 
+local selection_fields = {
+	"selected_type", "selected_asset_id", "selected_variant_id", "selected_episode", "selected_sequence",
+	"selected_shot_id", "selected_work_type", "selected_work_branch_id", "selected_work_version",
+	"selected_publish_version", "selected_version_kind", "filter"
+}
+
+function FlowinatorDialog:reset_filter(value)
+	state.filter = value or ""
+	if not self.filterText or text_value(self.filterText) == state.filter then return end
+	self.changing_filter = true
+	text_cache[self.filterText] = nil
+	set_text(self.filterText, state.filter)
+	self.changing_filter = false
+end
+
+function FlowinatorDialog:apply_filter(clear)
+	local query = clear and "" or text_value(self.filterText)
+	query = query:match("^%s*(.-)%s*$")
+	local changed = query ~= (state.filter or "")
+	if clear then self:reset_filter() else state.filter = query end
+	if not changed then return end
+	if state.browser_mode == "shots" then
+		self:refresh_variants(true)
+	else
+		self:refresh_assets(true)
+	end
+end
+
 function FlowinatorDialog:set_browser_mode(mode)
-	if mode ~= "shots" then
-		mode = "assets"
-	end
-	if state.browser_mode == mode then
-		return
-	end
+	if state.browser_mode == mode then return end
+	state.mode_selections = state.mode_selections or {}
+	local previous = {}
+	for _, key in ipairs(selection_fields) do previous[key] = state[key] end
+	state.mode_selections[state.browser_mode] = previous
 	state.browser_mode = mode
-	self:reset_selection()
+	local saved = state.mode_selections[mode] or {}
+	for _, key in ipairs(selection_fields) do state[key] = saved[key] end
+	state.selected_version_kind = state.selected_version_kind or "work"
+	self:reset_filter(state.filter)
 	if not (state.loaded_modes and state.loaded_modes[mode]) then self:reload_assets() end
-	self:refresh()
+	self:refresh_mode_buttons()
+	self:refresh_types()
+	self:refresh_assets()
 end
 
 function FlowinatorDialog:refresh_mode_buttons()
-	set_text(self.modeStatus, state.browser_mode == "shots" and "Mode: Shots" or "Mode: Assets")
-	set_text(self.typeTitle, state.browser_mode == "shots" and "EPISODE" or "TYPE")
-	set_text(self.nameTitle, state.browser_mode == "shots" and "SEQUENCE" or "NAME")
-	set_text(self.variantTitle, state.browser_mode == "shots" and "SHOT" or "VARIANT")
+	local shots = state.browser_mode == "shots"
+	call_method(self.shotsModeButton, "Enable", not shots)
+	call_method(self.assetsModeButton, "Enable", shots)
+	set_text(self.filterLabel, shots and "Shot name" or "Asset name")
+	set_text(self.typeTitle, shots and "EPISODE" or "TYPE")
+	set_text(self.nameTitle, shots and "SEQUENCE" or "ASSET")
+	set_text(self.variantTitle, shots and "SHOT" or "VARIANT")
 end
 
-function FlowinatorDialog:current_item_label()
-	return state.browser_mode == "shots" and "shot" or "asset"
+-- The index only provides labels and IDs. Only a verified manifest may
+-- be used for branch selection, hierarchy changes or workfile operations.
+local function selected_manifest(collection, id, open_entry)
+	if not id or not state.project then return nil end
+	local item = collection[id]
+	if item == false then return nil, "Multiple index entries share ID " .. tostring(id) .. ". Check the project index." end
+	if not item or item._manifest_text then return item end
+	local manifest, err = open_entry(state.project.root, item)
+	if not manifest then return nil, err end
+	collection[id] = manifest
+	return manifest
 end
 
 function FlowinatorDialog:current_item(recover)
 	if state.browser_mode == "shots" then
 		if not state.project or not state.selected_shot_id then return nil end
-		local shot = state.shots_by_id[state.selected_shot_id]
+		local shot = self:base_shot()
 		if not state.selected_work_branch_id then return nil end
 		local branch = shot and Shots.branch(shot, state.selected_work_branch_id)
 		if branch and branch.id == state.selected_work_branch_id then return Shots.branch_item(state.project.root, shot, branch, recover) end
 		return nil
 	end
 	if not state.project or not state.selected_asset_id then return nil end
-	local asset = state.assets_by_id[state.selected_asset_id]
+	local asset = self:base_asset()
 	local variant = asset and Assets.variant(asset, state.selected_variant_id)
 	if not state.selected_work_branch_id then return nil end
 	local branch = variant and variant.id == state.selected_variant_id and Assets.branch(variant, state.selected_work_branch_id)
@@ -1614,7 +1507,8 @@ end
 
 function FlowinatorDialog:base_asset()
 	if not state.project or not state.selected_asset_id then return nil end
-	return state.assets_by_id[state.selected_asset_id]
+	local asset = state.assets_by_id[state.selected_asset_id]
+	if asset and asset._manifest_text then return asset end
 end
 
 -- A save always reloads the manifest and history under the work item lock.
@@ -1633,24 +1527,22 @@ end
 
 function FlowinatorDialog:base_shot()
 	if not state.project or not state.selected_shot_id then return nil end
-	return state.shots_by_id[state.selected_shot_id]
+	local shot = state.shots_by_id[state.selected_shot_id]
+	if shot and shot._manifest_text then return shot end
 end
 
 function FlowinatorDialog:selected_variant()
 	local asset = self:base_asset()
-	if not asset then return nil end
-	return Assets.variant(asset, state.selected_variant_id)
+	if not asset or not state.selected_variant_id then return nil end
+	local variant = Assets.variant(asset, state.selected_variant_id)
+	if variant and variant.id == state.selected_variant_id then return variant end
 end
 
 function FlowinatorDialog:selected_branch()
-	if state.browser_mode == "shots" then
-		local shot = self:base_shot()
-		if not state.selected_work_branch_id then return nil end
-		return shot and Shots.branch(shot, state.selected_work_branch_id) or nil
-	end
-	local variant = self:selected_variant()
 	if not state.selected_work_branch_id then return nil end
-	return variant and Assets.branch(variant, state.selected_work_branch_id) or nil
+	for _, branch in ipairs(self.visible_branches or {}) do
+		if branch.id == state.selected_work_branch_id then return branch end
+	end
 end
 
 function FlowinatorDialog:current_item_folder(item)
@@ -1660,34 +1552,12 @@ function FlowinatorDialog:current_item_folder(item)
 	return Assets.asset_folder(state.project.root, item)
 end
 
-function FlowinatorDialog:current_detail_title()
-	return state.browser_mode == "shots" and "Shot Details" or "Asset Details"
-end
-
 function FlowinatorDialog:current_empty_title()
 	return state.browser_mode == "shots" and "No shot selected" or "No asset selected"
 end
 
 function FlowinatorDialog:current_select_message()
 	return state.browser_mode == "shots" and "Select a shot first." or "Select an asset first."
-end
-
-function FlowinatorDialog:preferred_asset_type(types)
-	if state.selected_type then
-		for _, type_name in ipairs(types) do
-			if type_name == state.selected_type then
-				return state.selected_type
-			end
-		end
-	end
-	for _, asset in ipairs(state.assets or {}) do
-		for _, type_name in ipairs(types) do
-			if asset.type == type_name then
-				return type_name
-			end
-		end
-	end
-	return types[1]
 end
 
 -- compatibility name used by the existing workflow methods
@@ -1699,12 +1569,8 @@ function FlowinatorDialog:new_project()
 	local d = ProjectDialog:new("create")
 	ProjectDialog.result = nil
 	d:DoModal()
-	local result = ProjectDialog.result or {
-		location = text_value(d.location),
-		name = text_value(d.name),
-		code = text_value(d.code),
-		notes = text_value(d.notes)
-	}
+	local result = ProjectDialog.result
+	if not result then return end
 	local location = result.location
 	if location == "" then location = select_folder("Select Project Location") or "" end
 	if location == "" or result.name == "" then
@@ -1720,7 +1586,8 @@ function FlowinatorDialog:open_project()
 	local d = ProjectDialog:new("open")
 	ProjectDialog.result = nil
 	d:DoModal()
-	local result = ProjectDialog.result or {root = project_root_value(d)}
+	local result = ProjectDialog.result
+	if not result then return end
 	local root = result.root
 	if root == "" then root = select_folder("Select Project Root") or "" end
 	if root == "" then return end
@@ -1732,7 +1599,9 @@ function FlowinatorDialog:add_user()
 	local d = UserDialog:new("Add User")
 	UserDialog.result = nil
 	d:DoModal()
-	local result = UserDialog.result or {username = text_value(d.username), password = text_value(d.password)}
+	local result = UserDialog.result
+	UserDialog.result, UserDialog.dialog = nil, nil
+	if not result then return end
 	local ok, err = Users.add(state.project.root, result.username, result.password, Users.ROLE_ARTIST)
 	alert(ok and "User added." or err)
 	self:refresh_status()
@@ -1743,7 +1612,9 @@ function FlowinatorDialog:login()
 	local d = UserDialog:new("Login")
 	UserDialog.result = nil
 	d:DoModal()
-	local result = UserDialog.result or {username = text_value(d.username), password = text_value(d.password)}
+	local result = UserDialog.result
+	UserDialog.result, UserDialog.dialog = nil, nil
+	if not result then return end
 	local ok, err = Users.login(state.project.root, result.username, result.password)
 	if ok then
 		state.current_user = result.username
@@ -1755,7 +1626,8 @@ end
 
 function FlowinatorDialog:logout()
 	if not self:require_project() then return end
-	Users.clear_current(state.project.root)
+	local ok, err = Users.clear_current(state.project.root)
+	if not ok then alert(err or "Could not clear the local session."); return end
 	state.current_user = nil
 	self:refresh_status()
 	self:refresh_selected_details()
@@ -1768,21 +1640,20 @@ function FlowinatorDialog:project_settings()
 	ProjectSettingsDialog.result = nil
 	d:DoModal()
 	local result = ProjectSettingsDialog.result
-	if not result then
-		return
-	end
-	if result.name and result.name ~= "" then
+	ProjectSettingsDialog.dialog = nil
+	if result and result.name and result.name ~= "" then
 		local ok, updated = Project.update(state.project.root, {name = result.name, use_episodes = result.use_episodes})
 		if ok and updated then
 			state.project = updated
-			self:refresh_status()
+			Project.remember(updated.root, updated)
 			alert("Project settings saved.")
 		else
 			alert(updated or "Could not save project settings.")
 		end
-	else
-		self:refresh_status()
 	end
+	-- Account and role changes take effect independently of the settings form.
+	self:refresh_status()
+	self:refresh_selected_details()
 end
 
 function FlowinatorDialog:add_type()
@@ -1794,7 +1665,7 @@ function FlowinatorDialog:add_type()
 	local d = TypeDialog:new()
 	TypeDialog.result = nil
 	d:DoModal()
-	local type_name = TypeDialog.result or text_value(d.name)
+	local type_name = TypeDialog.result
 	if not type_name or type_name == "" then return end
 	local ok, err = Assets.add_type(state.project.root, type_name)
 	if not ok then
@@ -1802,6 +1673,8 @@ function FlowinatorDialog:add_type()
 		return
 	end
 	state.selected_type = type_name
+	self:reset_filter()
+	state.asset_types = Assets.types(state.project.root, state.assets)
 	self:refresh_types()
 	self:refresh_assets()
 end
@@ -1811,19 +1684,20 @@ function FlowinatorDialog:create_episode()
 		local proceed = confirm_warning(
 			"Episode mode is disabled.",
 			"You can still add an Episode, but enabling Episode mode is recommended.",
-		"Continue adding the Episode?",
-		"Add"
+			"Continue adding the Episode?",
+			"Add"
 		)
 		if not proceed then return end
 	end
 	local d = TypeDialog:new("Add Episode", "Episode Name")
 	TypeDialog.result = nil
 	d:DoModal()
-	local name = TypeDialog.result or text_value(d.name)
+	local name = TypeDialog.result
 	if not name or name == "" then return end
 	local ok, err = Shots.add_episode(state.project.root, name)
 	if not ok then alert(err) return end
 	state.selected_episode = name
+	self:reset_filter()
 	state.selected_sequence = nil
 	state.selected_shot_id = nil
 	state.selected_work_branch_id = nil
@@ -1865,6 +1739,7 @@ function FlowinatorDialog:create_sequence()
 	)
 	if not ok then alert(created_or_err) return end
 	state.selected_episode = episode_label(episode)
+	self:reset_filter()
 	state.selected_sequence = result.sequence
 	state.selected_shot_id = created_or_err[1] and created_or_err[1].id or nil
 	state.selected_work_branch_id = nil
@@ -1873,7 +1748,6 @@ function FlowinatorDialog:create_sequence()
 	self:reload_assets()
 	self:refresh_types()
 	self:refresh_assets()
-	self:refresh_variants()
 end
 
 function FlowinatorDialog:delete_type()
@@ -1943,48 +1817,40 @@ end
 
 function FlowinatorDialog:delete_item()
 	if not self:require_project() then return end
-	local session = Recycle.begin(state.project.root)
 	local ok, err
 	if state.browser_mode == "shots" then
-		if not state.selected_shot_id then
-			if not state.selected_sequence or not self:require_project_admin() then return end
-			if not self:confirm_recycle("Sequence " .. state.selected_sequence) then return end
-			ok, err = Shots.delete_sequence(state.project.root, selected_episode_value(), state.selected_sequence, session)
-		else
-			local shot = self:base_shot()
-			if not shot then alert("Select a shot first.") return end
-			if not self:can_delete(shot.owner) or not self:confirm_recycle("Shot " .. shot.name) then return end
-			ok, err = Shots.delete(state.project.root, shot.id, session)
-		end
+		if not state.selected_sequence or not self:require_project_admin() then return end
+		if not confirm_warning("Move the entire sequence to Flowinator Recycle?",
+			state.selected_episode .. " / " .. state.selected_sequence,
+			"This includes every shot, even those hidden by the filter.", "Move Sequence") then return end
+		ok, err = Shots.delete_sequence(state.project.root, selected_episode_value(), state.selected_sequence)
 	else
 		local asset = self:base_asset()
 		if not asset then alert("Select an asset first.") return end
 		if not self:can_delete(asset.owner) or not self:confirm_recycle("Asset " .. asset.name) then return end
-		ok, err = Assets.delete(state.project.root, asset.id, session)
+		ok, err = Assets.delete(state.project.root, asset.id)
 	end
 	if not ok then alert(err or "Could not move the item to Flowinator Recycle.") return end
-	self:reset_selection()
+	self:reset_filter()
 	self:reload_assets()
 	self:refresh()
 end
 
 function FlowinatorDialog:delete_variant()
 	if not self:require_project() then return end
-	local session = Recycle.begin(state.project.root)
 	local ok, err
 	if state.browser_mode == "shots" then
 		local shot = self:base_shot()
 		if not shot then alert("Select a shot first.") return end
 		if not self:can_delete(shot.owner) or not self:confirm_recycle("Shot " .. shot.name) then return end
-		ok, err = Shots.delete(state.project.root, shot.id, session)
+		ok, err = Shots.delete(state.project.root, shot.id)
 	else
 		local asset, variant = self:base_asset(), self:selected_variant()
 		if not asset or not variant then alert("Select a variant first.") return end
 		if not self:can_delete(asset.owner) or not self:confirm_recycle("Variant " .. variant.name) then return end
-		ok, err = Assets.delete_variant(state.project.root, asset.id, variant.id, session)
+		ok, err = Assets.delete_variant(state.project.root, asset.id, variant.id)
 	end
 	if not ok then alert(err or "Could not move the variant to Flowinator Recycle.") return end
-	self:reset_selection()
 	self:reload_assets()
 	self:refresh()
 end
@@ -2044,7 +1910,7 @@ function FlowinatorDialog:delete_work_version()
 	local ok, err = Versions.delete_workfile(state.project.root, asset, entry.version, Recycle.begin(state.project.root))
 	if not ok then alert(err or "Could not move the Work Version to Flowinator Recycle.") return end
 	state.selected_work_version = nil
-	self:refresh_versions()
+	self:refresh_versions(asset)
 	if err then alert(err) end
 end
 
@@ -2052,7 +1918,7 @@ local function ask_name(title)
 	local d = TypeDialog:new(title or "Add", "Name")
 	TypeDialog.result = nil
 	d:DoModal()
-	return TypeDialog.result or text_value(d.name)
+	return TypeDialog.result
 end
 
 function FlowinatorDialog:add_variant()
@@ -2111,7 +1977,7 @@ function FlowinatorDialog:add_work_item()
 		local d = WorkItemDialog:new(prefix)
 		WorkItemDialog.result = nil
 		d:DoModal()
-		local name = WorkItemDialog.result or text_value(d.name)
+		local name = WorkItemDialog.result
 		if not name or name == "" then return end
 		local ok, result = Shots.add_work_item(state.project.root, shot, state.selected_work_type, name)
 		if not ok then alert(result) return end
@@ -2123,20 +1989,20 @@ function FlowinatorDialog:add_work_item()
 	end
 	local asset = self:base_asset()
 	local variant = self:selected_variant()
-	local branch = self:selected_branch()
-	if not asset or not variant or not branch then alert("Select a Work Type first.") return end
+	local work_type = state.selected_work_type
+	if not asset or not variant or not work_type then alert("Select a Work Type first.") return end
 	local prefix_parts = {asset.safe_name or Paths.safe_name(asset.name)}
 	if variant.name and variant.name ~= "Default" then
 		table.insert(prefix_parts, Paths.safe_name(variant.name))
 	end
-	table.insert(prefix_parts, Paths.safe_name(branch.work_type or "Work"))
+	table.insert(prefix_parts, Paths.safe_name(work_type))
 	local prefix = table.concat(prefix_parts, "_") .. "_"
 	local d = WorkItemDialog:new(prefix)
 	WorkItemDialog.result = nil
 	d:DoModal()
-	local name = WorkItemDialog.result or text_value(d.name)
+	local name = WorkItemDialog.result
 	if not name or name == "" then return end
-	local ok, result = Assets.add_work_item(state.project.root, asset, variant, branch.work_type, name)
+	local ok, result = Assets.add_work_item(state.project.root, asset, variant, work_type, name)
 	if not ok then alert(result) return end
 	state.selected_work_branch_id = result.id
 	self:reset_version_selection()
@@ -2164,9 +2030,11 @@ function FlowinatorDialog:create_shot()
 	if not shot then alert(err or "Could not create the shot."); return end
 	self:reload_assets()
 	state.selected_shot_id = shot.id
+	self:reset_filter()
 	state.selected_episode = episode_label(result.episode)
 	state.selected_sequence = result.sequence
 	state.selected_work_branch_id = nil
+	state.selected_work_type = nil
 	self:reset_version_selection()
 	self:refresh_assets()
 end
@@ -2181,12 +2049,8 @@ function FlowinatorDialog:create_asset()
 	local d = AssetDialog:new()
 	AssetDialog.result = nil
 	d:DoModal()
-	local result = AssetDialog.result or {
-		name = text_value(d.name),
-		asset_type = AssetDialog.asset_type or "Character",
-		commit = text_value(d.commit),
-		work_types = {"Draw", "Rig"}
-	}
+	local result = AssetDialog.result
+	if not result then return end
 	if result.name == "" then
 		alert("Asset Name is required.")
 		return
@@ -2194,6 +2058,7 @@ function FlowinatorDialog:create_asset()
 	local asset, err = Assets.create_cached(state.project.root, state.assets, result.name, result.asset_type, user, result.commit, result.work_types)
 	if not asset then alert(err or "Could not create the asset."); return end
 	self:replace_asset_in_state(asset)
+	self:reset_filter()
 	state.selected_type = result.asset_type
 	state.selected_asset_id = asset.id
 	local default_variant = asset.variants and asset.variants[1] or nil
@@ -2231,11 +2096,12 @@ end
 
 function FlowinatorDialog:select_type_from_list()
 	if not self.typeList or type(self.typeList.SelItem) ~= "function" then return end
-	local sel_idx = call_method(self.typeList, "SelItem") or 0
+	local sel_idx = call_method(self.typeList, "SelItem") or -1
 	local row = state.type_rows[sel_idx + 1]
 	if row then
 		if state.browser_mode == "shots" then
 			if row.key == state.selected_episode then return end
+			self:reset_filter()
 			state.selected_episode = row.key
 			state.selected_sequence = nil
 			state.selected_shot_id = nil
@@ -2245,6 +2111,7 @@ function FlowinatorDialog:select_type_from_list()
 			self:refresh_assets()
 		else
 			if row.type == state.selected_type then return end
+			self:reset_filter()
 			state.selected_type = row.type
 			state.selected_asset_id = nil
 			state.selected_variant_id = nil
@@ -2258,11 +2125,12 @@ end
 
 function FlowinatorDialog:select_asset_from_list()
 	if not self.assetList or type(self.assetList.SelItem) ~= "function" then return end
-	local index = call_method(self.assetList, "SelItem") or 0
+	local index = call_method(self.assetList, "SelItem") or -1
 	local row = state.asset_rows[index + 1]
 	if row then
 		if state.browser_mode == "shots" then
 			if row.sequence == state.selected_sequence then return end
+			self:reset_filter()
 			state.selected_sequence = row.sequence
 			state.selected_shot_id = nil
 			state.selected_work_branch_id = nil
@@ -2282,7 +2150,7 @@ end
 
 function FlowinatorDialog:select_variant_from_list()
 	if not self.variantList or type(self.variantList.SelItem) ~= "function" then return end
-	local index = call_method(self.variantList, "SelItem") or 0
+	local index = call_method(self.variantList, "SelItem") or -1
 	local row = state.variant_rows[index + 1]
 	if not row then return end
 	if row.info then return end
@@ -2304,7 +2172,7 @@ end
 
 function FlowinatorDialog:select_work_type_from_list()
 	if not self.workTypeList or type(self.workTypeList.SelItem) ~= "function" then return end
-	local index = call_method(self.workTypeList, "SelItem") or 0
+	local index = call_method(self.workTypeList, "SelItem") or -1
 	local row = state.work_type_rows[index + 1]
 	if not row or row.work_type == state.selected_work_type then return end
 	state.selected_work_type = row.work_type
@@ -2315,7 +2183,7 @@ end
 
 function FlowinatorDialog:select_work_item_from_list()
 	if not self.workItemList or type(self.workItemList.SelItem) ~= "function" then return end
-	local index = call_method(self.workItemList, "SelItem") or 0
+	local index = call_method(self.workItemList, "SelItem") or -1
 	local row = state.work_item_rows[index + 1]
 	if not row or row.id == state.selected_work_branch_id then return end
 	state.selected_work_branch_id = row.id
@@ -2325,7 +2193,7 @@ end
 
 function FlowinatorDialog:select_work_version_from_list()
 	if not self.workVersionList or type(self.workVersionList.SelItem) ~= "function" then return end
-	local index = call_method(self.workVersionList, "SelItem") or 0
+	local index = call_method(self.workVersionList, "SelItem") or -1
 	local row = state.work_version_rows[index + 1]
 	if row then
 		if row.version == state.selected_work_version and state.selected_version_kind == "work" then return end
@@ -2337,7 +2205,7 @@ end
 
 function FlowinatorDialog:select_publish_version_from_list()
 	if not self.publishVersionList or type(self.publishVersionList.SelItem) ~= "function" then return end
-	local index = call_method(self.publishVersionList, "SelItem") or 0
+	local index = call_method(self.publishVersionList, "SelItem") or -1
 	local row = state.publish_version_rows[index + 1]
 	if row then
 		if row.version == state.selected_publish_version and state.selected_version_kind == "publish" then return end
@@ -2358,7 +2226,7 @@ function FlowinatorDialog:set_preview()
 	end)
 	if not path then alert(err or "Could not render preview.") return end
 	self.preview_resources = {}
-	self:refresh_versions()
+	self:refresh_versions(selection.asset)
 	if err then alert(err) end
 	return true
 end
@@ -2465,9 +2333,9 @@ function FlowinatorDialog:load_version()
 	local asset, read_error = self:current_item()
 	if read_error then alert(read_error); return end
 	if not asset then alert("Select an asset first.") return end
-	local ok = Versions.load_workfile(asset, state.selected_work_version, state.project.root)
+	local ok, err = Versions.load_workfile(asset, state.selected_work_version, state.project.root)
 	if not ok then
-		alert("Could not load the selected version.")
+		alert(err or "Could not load the selected version.")
 	end
 end
 
@@ -2492,6 +2360,8 @@ function FlowinatorDialog:create_workfile()
 	local asset, read_error = self:current_item()
 	if read_error then alert(read_error); return end
 	if not user or not asset then alert("Select an asset first.") return end
+	local commit = ask_commit("Create Workfile")
+	if commit == nil then return end
 	if #(asset.workfiles or {}) > 0 then
 		local previous_branch_id = state.selected_work_branch_id
 		self:add_work_item()
@@ -2501,7 +2371,6 @@ function FlowinatorDialog:create_workfile()
 		asset = self:selected_asset()
 		if not asset then return end
 	end
-	local commit = ask_commit("Create Workfile")
 	local path, err = with_live_moho(self.moho, function(moho)
 		return Versions.create_workfile(state.project.root, asset, moho, user, commit)
 	end)
@@ -2518,6 +2387,7 @@ function FlowinatorDialog:save_version()
 	if read_error then alert(read_error); return end
 	if not user or not asset then alert("Select an asset first.") return end
 	local commit = ask_commit("Save New Version")
+	if commit == nil then return end
 	local path, err = with_live_moho(self.moho, function(moho)
 		return Versions.save_new(state.project.root, asset, moho, user, commit)
 	end)
@@ -2549,530 +2419,332 @@ function FlowinatorDialog:publish_version()
 end
 
 function FlowinatorDialog:open_folder()
-	local asset = self:selected_asset()
+	local asset = self.displayed_item
 	if not asset then alert("Select an asset first.") return end
-	Paths.open_folder(self:current_item_folder(asset))
+	local ok, err = Paths.open_folder(self:current_item_folder(asset))
+	if not ok then alert(err) end
 end
 
 function FlowinatorDialog:refresh_status()
-	state.current_role = nil
-	local path = state.project and state.project.root or ""
-	local notes = state.project and state.project.notes or ""
-	set_text(self.projectPath, path)
-	set_text(self.projectNotes, notes ~= "" and ("Notes: " .. notes:gsub("%s+", " ")) or "")
-	call_method(self.projectPath, "SetTooltip", path)
-	call_method(self.projectNotes, "SetTooltip", notes)
-	if state.project then
-		local code = state.project.code or ""
-		local name = state.project.name or "Untitled"
-		set_text(self.projectStatus, code ~= "" and (name .. " [" .. code .. "]") or name)
-		local user = state.current_user or Users.current(state.project.root)
-		if user and user ~= "" then
-			local role = Users.role(state.project.root, user)
-			state.current_role = role
-			set_text(self.userStatus, "User: " .. user .. " (" .. Users.role_label(role) .. ")")
-		else
-			set_text(self.userStatus, "User: not logged in")
+	local project = state.project
+	local user, role, err
+	if project then user, role, err = Users.current(project.root) end
+	state.current_user, state.current_role = user, role
+	if err then alert(err) end
+	local title = project and project.name or "No project selected"
+	if project and project.code and project.code ~= "" then title = title .. " [" .. project.code .. "]" end
+	short_text(self.projectStatus, title, 26)
+	short_text(self.userStatus, user and (user .. " / " .. Users.role_label(state.current_role)) or "Not logged in", 23)
+	call_method(self.infoButton, "SetTooltip", project and project.root or "Project path and notes")
+	call_method(self.infoButton, "Enable", project ~= nil)
+	call_method(self.settingsButton, "Enable", project ~= nil)
+	call_method(self.refreshButton, "Enable", project ~= nil)
+	call_method(self.loginButton, "Enable", project ~= nil)
+	call_method(self.logoutButton, "Enable", user ~= nil)
+end
+
+-- Append-only changes (especially new work versions) should only touch
+-- the tail of the native list. Never reuse selection across different IDs.
+local rendered_lists = setmetatable({}, {__mode = "k"})
+local function render_rows(list, rows, field, selected)
+	local cached = rendered_lists[list]
+	local count = list:CountItems()
+	local old = cached and cached.field == field and cached.rows or {}
+	local prefix, index = 0, nil
+	for i, row in ipairs(rows) do
+		if selected ~= nil and row[field] == selected then index = i - 1 end
+		if i == prefix + 1 and i <= count and old[i] and old[i][field] == row[field] and old[i].label == row.label then
+			prefix = i
 		end
-	else
-		set_text(self.projectStatus, "No project selected")
-		set_text(self.userStatus, "User: not logged in")
 	end
+	-- Rebuilding clears a native selection when its row disappears.
+	if not index then prefix = 0 end
+	local previous = state.refreshing_lists
+	state.refreshing_lists = true
+	for i = count - 1, prefix, -1 do list:RemoveItem(i, false) end
+	for i = prefix + 1, #rows do list:AddItem(rows[i].label or rows[i][field], false) end
+	if index then call_method(list, "SetSelItem", index, false) end
+	call_method(list, "Redraw")
+	state.refreshing_lists = previous
+	rendered_lists[list] = {field = field, rows = rows}
+	return index ~= nil
 end
 
 function FlowinatorDialog:refresh_types()
-	local was_refreshing = state.refreshing_lists
-	state.refreshing_lists = true
-	clear_text_list(self.typeList)
-	state.type_rows = {}
-	if not state.project then
-		call_method(self.typeList, "Redraw")
-		state.refreshing_lists = was_refreshing
-		return
-	end
-	local selected_index = 0
-	local selected_visible = false
-	if state.browser_mode == "shots" then
+	local rows = {}
+	local shots = state.browser_mode == "shots"
+	if state.project and shots then
 		local seen = {Default = true}
-		table.insert(state.type_rows, {key = "Default"})
-		call_method(self.typeList, "AddItem", "Default", false)
-		if state.selected_episode == "Default" then
-			selected_index = 0
-			selected_visible = true
-		end
-		for _, seq in ipairs((state.shot_sequences or {})) do
+		rows[1] = {key = "Default"}
+		for _, seq in ipairs(state.shot_sequences or {}) do
 			local key = episode_label(seq.episode)
-			if key ~= "" and not seen[key] then
+			if not seen[key] then
 				seen[key] = true
-				table.insert(state.type_rows, {key = key})
-				call_method(self.typeList, "AddItem", key, false)
-				if key == state.selected_episode then
-					selected_index = #state.type_rows - 1
-					selected_visible = true
-				end
+				rows[#rows + 1] = {key = key}
 			end
 		end
-	else
-		local types = Assets.types(state.project.root, state.assets)
-		for _, type_name in ipairs(types) do
-			table.insert(state.type_rows, {type = type_name})
-			call_method(self.typeList, "AddItem", type_name, false)
-			if type_name == state.selected_type then
-				selected_index = #state.type_rows - 1
-				selected_visible = true
-			end
-		end
+	elseif state.project then
+		for _, name in ipairs(state.asset_types or {}) do rows[#rows + 1] = {type = name} end
 	end
-	if #state.type_rows > 0 and selected_visible then
-		call_method(self.typeList, "SetSelItem", selected_index, false)
-	else
+	state.type_rows = rows
+	if not render_rows(self.typeList, rows, shots and "key" or "type", shots and state.selected_episode or state.selected_type) then
 		self:reset_selection()
-		if state.browser_mode == "assets" then state.selected_type = nil end
+		state.selected_type = nil
 	end
-	call_method(self.typeList, "Redraw")
-	state.refreshing_lists = was_refreshing
 end
 
-function FlowinatorDialog:refresh_assets()
-	local was_refreshing = state.refreshing_lists
-	state.refreshing_lists = true
-	clear_text_list(self.assetList)
-	state.asset_rows = {}
-	clear_text_list(self.variantList)
-	state.variant_rows = {}
-	clear_text_list(self.workTypeList)
-	state.work_type_rows = {}
-	clear_text_list(self.workItemList)
-	state.work_item_rows = {}
-	if not state.project then
-		call_method(self.assetList, "Redraw")
-		call_method(self.variantList, "Redraw")
-		call_method(self.workTypeList, "Redraw")
-		call_method(self.workItemList, "Redraw")
-		self:refresh_versions()
-		state.refreshing_lists = was_refreshing
-		return
+local function search_key(name)
+	return name:gsub("İ", "i"):gsub("ı", "i"):gsub("Ç", "ç"):gsub("Ğ", "ğ")
+		:gsub("Ö", "ö"):gsub("Ş", "ş"):gsub("Ü", "ü"):lower()
+end
+
+local function filtered_rows(items, asset_type)
+	local rows, total = {}, 0
+	local query = search_key(state.filter or "")
+	for _, item in ipairs(items) do
+		if not asset_type or item.type == asset_type then
+			total = total + 1
+			local name = item.name or ""
+			if query == "" or search_key(name):find(query, 1, true) then
+				rows[#rows + 1] = {id = item.id, label = name}
+			end
+		end
 	end
-	if state.browser_mode ~= "shots" and (not state.selected_type or state.selected_type == "") then
-		call_method(self.assetList, "Redraw")
-		call_method(self.variantList, "Redraw")
-		call_method(self.workTypeList, "Redraw")
-		call_method(self.workItemList, "Redraw")
-		self:refresh_versions()
-		state.refreshing_lists = was_refreshing
-		return
-	end
-	if state.browser_mode == "shots" and (not state.selected_episode or state.selected_episode == "") then
-		call_method(self.assetList, "Redraw")
-		call_method(self.variantList, "Redraw")
-		call_method(self.workTypeList, "Redraw")
-		call_method(self.workItemList, "Redraw")
-		self:refresh_versions()
-		state.refreshing_lists = was_refreshing
-		return
-	end
-	local selected_visible = false
-	local selected_index = 0
+	return rows, total
+end
+
+function FlowinatorDialog:refresh_filter(count, total, available)
+	local shots = state.browser_mode == "shots"
+	local hint = shots and "Select a sequence" or "Select a type"
+	local noun = shots and "shots" or "assets"
+	local result = count == total and tostring(total) or (count .. " of " .. total)
+	set_text(self.matchCount, available and (result .. " " .. noun) or hint)
+	call_method(self.filterText, "Enable", available)
+	call_method(self.filterButton, "Enable", available)
+	call_method(self.clearFilterButton, "Enable", available)
+end
+
+function FlowinatorDialog:refresh_assets(filter_only)
+	self.manifest_error = nil
+	local rows = {}
 	if state.browser_mode == "shots" then
 		local seen = {}
-		for _, seq in ipairs((state.shot_sequences or {})) do
-			if episode_label(seq.episode) == state.selected_episode and seq.sequence and seq.sequence ~= "" and not seen[seq.sequence] then
-				seen[seq.sequence] = true
-				table.insert(state.asset_rows, {sequence = seq.sequence})
-				call_method(self.assetList, "AddItem", seq.sequence, false)
-				if seq.sequence == state.selected_sequence then
-					selected_visible = true
-					selected_index = #state.asset_rows - 1
-				end
+		for _, seq in ipairs(state.shot_sequences or {}) do
+			local name = seq.sequence
+			if name and name ~= "" and episode_label(seq.episode) == state.selected_episode and not seen[name] then
+				seen[name] = true
+				rows[#rows + 1] = {sequence = name}
 			end
 		end
-		if #state.asset_rows > 0 and selected_visible then
-			call_method(self.assetList, "SetSelItem", selected_index, false)
-		else
+		state.asset_rows = rows
+		if not render_rows(self.assetList, rows, "sequence", state.selected_sequence) then
 			state.selected_sequence = nil
 			state.selected_shot_id = nil
-			state.selected_work_branch_id = nil
-			state.selected_work_type = nil
-			self:reset_version_selection()
 		end
 	else
-		for _, item in ipairs(state.assets or {}) do
-			if item.type == state.selected_type then
-				table.insert(state.asset_rows, {id = item.id})
-				call_method(self.assetList, "AddItem", asset_table_row(item.name), false)
-				if item.id == state.selected_asset_id then
-					selected_visible = true
-					selected_index = #state.asset_rows - 1
-				end
-			end
-		end
-		if #state.asset_rows > 0 and selected_visible then
-			call_method(self.assetList, "SetSelItem", selected_index, false)
-		else
+		local total = 0
+		if state.selected_type then rows, total = filtered_rows(state.assets, state.selected_type) end
+		state.asset_rows = rows
+		self:refresh_filter(#rows, total, state.selected_type ~= nil)
+		if not render_rows(self.assetList, rows, "id", state.selected_asset_id) then
 			state.selected_asset_id = nil
 			state.selected_variant_id = nil
-			state.selected_work_branch_id = nil
-			state.selected_work_type = nil
-			self:reset_version_selection()
-		end
-	end
-	call_method(self.assetList, "Redraw")
-	self:refresh_variants()
-	state.refreshing_lists = was_refreshing
-end
-
-function FlowinatorDialog:refresh_variants()
-	local was_refreshing = state.refreshing_lists
-	state.refreshing_lists = true
-	clear_text_list(self.variantList)
-	state.variant_rows = {}
-	if state.browser_mode == "shots" then
-		if not state.selected_sequence then
-			call_method(self.variantList, "Redraw")
-			self:refresh_workfiles()
-			state.refreshing_lists = was_refreshing
+		elseif filter_only then
 			return
 		end
-		local selected_visible = false
-		local selected_index = 0
+	end
+	self:refresh_variants()
+end
+
+function FlowinatorDialog:refresh_variants(filter_only)
+	local rows = {}
+	if state.browser_mode == "shots" then
 		local sequences = (state.shots_by_sequence or {})[state.selected_episode] or {}
-		for _, shot in ipairs(sequences[state.selected_sequence] or {}) do
-			table.insert(state.variant_rows, {id = shot.id})
-			call_method(self.variantList, "AddItem", asset_table_row(shot.name), false)
-			if shot.id == state.selected_shot_id then
-				selected_visible = true
-				selected_index = #state.variant_rows - 1
-			end
+		local total
+		rows, total = filtered_rows(sequences[state.selected_sequence] or {})
+		self:refresh_filter(#rows, total, state.selected_sequence ~= nil)
+	else
+		local asset, err = selected_manifest(state.assets_by_id, state.selected_asset_id, Assets.open_entry)
+		self.manifest_error = err
+		if err then alert(err) end
+		for _, variant in ipairs(asset and asset.variants or {}) do
+			rows[#rows + 1] = {id = variant.id, label = variant.name or "Default"}
 		end
-		if #state.variant_rows > 0 and selected_visible then
-			call_method(self.variantList, "SetSelItem", selected_index, false)
-		else
-			state.selected_shot_id = nil
-			state.selected_work_branch_id = nil
-			state.selected_work_type = nil
-			self:reset_version_selection()
-		end
-		call_method(self.variantList, "Redraw")
-		self:refresh_workfiles()
-		state.refreshing_lists = was_refreshing
+	end
+	state.variant_rows = rows
+	local shots = state.browser_mode == "shots"
+	if not render_rows(self.variantList, rows, "id", shots and state.selected_shot_id or state.selected_variant_id) then
+		if shots then state.selected_shot_id = nil else state.selected_variant_id = nil end
+		state.selected_work_branch_id = nil
+		state.selected_work_type = nil
+		self:reset_version_selection()
+	elseif filter_only then
 		return
 	end
-	local asset = self:base_asset()
-	if not asset then
-		call_method(self.variantList, "Redraw")
-		self:refresh_workfiles()
-		state.refreshing_lists = was_refreshing
-		return
-	end
-	if asset then
-		Assets.ensure_hierarchy(asset)
-		local selected_visible = false
-		local selected_index = 0
-		for _, variant in ipairs(asset.variants or {}) do
-			table.insert(state.variant_rows, {id = variant.id})
-			call_method(self.variantList, "AddItem", variant.name or "Default", false)
-			if variant.id == state.selected_variant_id then
-				selected_visible = true
-				selected_index = #state.variant_rows - 1
-			end
-		end
-		if #state.variant_rows > 0 and selected_visible then
-			call_method(self.variantList, "SetSelItem", selected_index, false)
-		else
-			state.selected_variant_id = nil
-			state.selected_work_branch_id = nil
-			state.selected_work_type = nil
-			self:reset_version_selection()
-		end
-	end
-	call_method(self.variantList, "Redraw")
 	self:refresh_workfiles()
-	state.refreshing_lists = was_refreshing
 end
 
 function FlowinatorDialog:refresh_workfiles()
-	local was_refreshing = state.refreshing_lists
-	state.refreshing_lists = true
-	clear_text_list(self.workTypeList)
-	clear_text_list(self.workItemList)
-	state.work_type_rows = {}
-	state.work_item_rows = {}
-	local branches = {}
+	local parent
 	if state.browser_mode == "shots" then
-		if not state.selected_shot_id then
-			call_method(self.workTypeList, "Redraw")
-			call_method(self.workItemList, "Redraw")
-			self:refresh_versions()
-			state.refreshing_lists = was_refreshing
-			return
-		end
-		local shot = self:base_shot()
-		if shot then
-			branches = shot.work_branches or {}
-		end
+		parent, self.manifest_error = selected_manifest(state.shots_by_id, state.selected_shot_id, Shots.open_entry)
+		if self.manifest_error then alert(self.manifest_error) end
 	else
-		if not state.selected_variant_id then
-			call_method(self.workTypeList, "Redraw")
-			call_method(self.workItemList, "Redraw")
-			self:refresh_versions()
-			state.refreshing_lists = was_refreshing
-			return
-		end
-		local variant = self:selected_variant()
-		if variant then
-			branches = variant.work_branches or {}
+		parent = self:selected_variant()
+	end
+	local rows, seen = {}, {}
+	self.visible_branches = parent and parent.work_branches or {}
+	for _, branch in ipairs(self.visible_branches) do
+		local name = branch.work_type
+		if name and not seen[name] then
+			seen[name] = true
+			rows[#rows + 1] = {work_type = name}
 		end
 	end
-	local seen = {}
-	local selected_type_index = 0
-	local selected_type_visible = false
-	for _, branch in ipairs(branches) do
-		if branch.work_type and not seen[branch.work_type] then
-			seen[branch.work_type] = true
-			table.insert(state.work_type_rows, {work_type = branch.work_type, id = branch.id})
-			local is_selected = branch.work_type == state.selected_work_type
-			local label = branch.work_type
-			call_method(self.workTypeList, "AddItem", label, false)
-			if is_selected then
-				selected_type_index = #state.work_type_rows - 1
-				selected_type_visible = true
-				state.selected_work_type = branch.work_type
-			end
-		end
-	end
-	if state.selected_work_type and not seen[state.selected_work_type] then
+	state.work_type_rows = rows
+	if not render_rows(self.workTypeList, rows, "work_type", state.selected_work_type) then
 		state.selected_work_type = nil
 		state.selected_work_branch_id = nil
-		self:reset_version_selection()
 	end
-	if #state.work_type_rows > 0 and selected_type_visible then
-		select_list_item(self.workTypeList, selected_type_index)
-	end
-	local selected_item_index = 0
-	local selected_visible = false
-	local item_for_label = state.browser_mode == "shots" and self:base_shot() or self:base_asset()
-	local selected_variant = state.browser_mode == "assets" and self:selected_variant() or nil
-	for _, branch in ipairs(branches) do
-		if branch.work_type == state.selected_work_type then
-			table.insert(state.work_item_rows, {id = branch.id})
-			local label_item = selected_variant and Assets.branch_item(item_for_label, selected_variant, branch) or item_for_label
-			local label = work_item_label(label_item, branch)
-			call_method(self.workItemList, "AddItem", label, false)
-			if branch.id == state.selected_work_branch_id then
-				selected_visible = true
-				selected_item_index = #state.work_item_rows - 1
-			end
-		end
-	end
-	if #state.work_item_rows > 0 and selected_visible then
-		call_method(self.workItemList, "SetSelItem", selected_item_index, false)
-	else
-		state.selected_work_branch_id = nil
-		self:reset_version_selection()
-	end
-	call_method(self.workTypeList, "Redraw")
-	call_method(self.workItemList, "Redraw")
-	self:refresh_versions()
-	state.refreshing_lists = was_refreshing
+	self:refresh_work_items()
 end
 
 function FlowinatorDialog:refresh_work_items()
-	local was_refreshing = state.refreshing_lists
-	state.refreshing_lists = true
-	clear_text_list(self.workItemList)
-	state.work_item_rows = {}
-	local branches = {}
-	if state.browser_mode == "shots" then
-		local shot = self:base_shot()
-		if shot then branches = shot.work_branches or {} end
-	else
-		local variant = self:selected_variant()
-		if variant then branches = variant.work_branches or {} end
-	end
-	local selected_item_index = 0
-	local selected_visible = false
-	local item_for_label = state.browser_mode == "shots" and self:base_shot() or self:base_asset()
-	local selected_variant = state.browser_mode == "assets" and self:selected_variant() or nil
-	for _, branch in ipairs(branches) do
+	local rows = {}
+	for _, branch in ipairs(self.visible_branches or {}) do
 		if branch.work_type == state.selected_work_type then
-			table.insert(state.work_item_rows, {id = branch.id})
-			local label_item = selected_variant and Assets.branch_item(item_for_label, selected_variant, branch) or item_for_label
-			call_method(self.workItemList, "AddItem", work_item_label(label_item, branch), false)
-			if branch.id == state.selected_work_branch_id then
-				selected_visible = true
-				selected_item_index = #state.work_item_rows - 1
-			end
+			rows[#rows + 1] = {id = branch.id, label = work_item_label(branch)}
 		end
 	end
-	if #state.work_item_rows > 0 and selected_visible then
-		call_method(self.workItemList, "SetSelItem", selected_item_index, false)
-	else
+	state.work_item_rows = rows
+	if not render_rows(self.workItemList, rows, "id", state.selected_work_branch_id) then
 		state.selected_work_branch_id = nil
 		self:reset_version_selection()
 	end
-	call_method(self.workItemList, "Redraw")
 	self:refresh_versions()
-	state.refreshing_lists = was_refreshing
+end
+
+local function version_rows(list, entries, selected, prefix, live)
+	local rows, found = {}, false
+	for i, entry in ipairs(entries) do
+		rows[i] = {version = entry.version, label = version_row(entry, prefix, live)}
+		if entry.version == selected then found = true end
+	end
+	if not found then selected = entries[#entries] and entries[#entries].version end
+	render_rows(list, rows, "version", selected)
+	return rows, selected
 end
 
 function FlowinatorDialog:refresh_versions(asset)
-	local was_refreshing = state.refreshing_lists
-	state.refreshing_lists = true
-	clear_text_list(self.workVersionList)
-	clear_text_list(self.publishVersionList)
-	state.work_version_rows = {}
-	state.publish_version_rows = {}
-
+	local after_write = asset ~= nil
 	local read_error
 	if not asset then asset, read_error = self:current_item() end
-	if not asset then
-		self:reset_version_selection()
-		call_method(self.workVersionList, "Redraw")
-		call_method(self.publishVersionList, "Redraw")
-		self:refresh_details(nil, read_error)
-		state.refreshing_lists = was_refreshing
-		return
+	local workfiles = asset and asset.workfiles or {}
+	local publishes = asset and asset.publishes or {}
+	local live = asset and asset.live_publish
+	state.work_version_rows, state.selected_work_version =
+		version_rows(self.workVersionList, workfiles, state.selected_work_version, "V")
+	state.publish_version_rows, state.selected_publish_version =
+		version_rows(self.publishVersionList, publishes, state.selected_publish_version, "P", live)
+	if not state.selected_publish_version then state.selected_version_kind = "work" end
+	set_text(self.workHeading, "WORK VERSIONS  (" .. #workfiles .. ")")
+	set_text(self.publishHeading, "PUBLISH VERSIONS  (" .. #publishes .. ")" .. (live and ("     Live " .. publish_label(live.version)) or ""))
+	-- Version clicks only redraw details. File actions still resolve fresh metadata.
+	self.displayed_item = asset
+	self.display_error = read_error or self.manifest_error
+	local live_path = live and live.path and live.path ~= "" and Paths.resolve(state.project.root, live.path)
+	-- A work save does not change the Live file. Refresh and file actions
+	-- still check the shared drive, as does publishing a different version.
+	if not after_write or not self.live_available or self.live_path ~= live_path or self.live_version ~= (live and live.version) then
+		self.live_available = live_path and Paths.exists(live_path)
 	end
-
-	local workfiles = asset.workfiles or {}
-	if #workfiles > 0 then
-		local selected_index = #workfiles - 1
-		local selected_exists = false
-		for i, workfile in ipairs(workfiles) do
-			table.insert(state.work_version_rows, {version = workfile.version})
-			call_method(self.workVersionList, "AddItem", version_row(workfile, "V"), false)
-			if workfile.version == state.selected_work_version then
-				selected_index = i - 1
-				selected_exists = true
-			end
-		end
-		if not selected_exists then
-			state.selected_work_version = workfiles[#workfiles].version
-			selected_index = #workfiles - 1
-		end
-		call_method(self.workVersionList, "SetSelItem", selected_index, false)
-	else
-		state.selected_work_version = nil
-	end
-	call_method(self.workVersionList, "Redraw")
-
-	local publishes = asset.publishes or {}
-	local live_publish = Versions.live_publish_entry(asset)
-	if #publishes > 0 then
-		local selected_index = #publishes - 1
-		local selected_exists = false
-		for i, publish in ipairs(publishes) do
-			table.insert(state.publish_version_rows, {version = publish.version})
-			call_method(self.publishVersionList, "AddItem", version_row(publish, "P", live_publish), false)
-			if publish.version == state.selected_publish_version then
-				selected_index = i - 1
-				selected_exists = true
-			end
-		end
-		if not selected_exists then
-			state.selected_publish_version = publishes[#publishes].version
-			selected_index = #publishes - 1
-		end
-		call_method(self.publishVersionList, "SetSelItem", selected_index, false)
-	else
-		state.selected_publish_version = nil
-		if state.selected_version_kind == "publish" then
-			state.selected_version_kind = "work"
-		end
-	end
-	call_method(self.publishVersionList, "Redraw")
-
-	if state.selected_version_kind == "publish" and not state.selected_publish_version then
-		state.selected_version_kind = "work"
-	end
-	self:refresh_details(asset)
-	state.refreshing_lists = was_refreshing
+	self.live_path, self.live_version = live_path, live and live.version
+	self:refresh_selected_details()
 end
 
 function FlowinatorDialog:refresh_actions(asset, entry, read_error)
 	local work = asset and Versions.workfile(asset, state.selected_work_version)
-	local live = asset and Versions.live_publish_entry(asset)
-	local has_live = live and live.path and live.path ~= "" and Paths.exists(Paths.resolve(state.project.root, live.path))
+	local has_live = self.live_available
 	local is_rig = asset and asset.type == "Character" and asset.work_type == "Rig"
-	local can_replace = has_live and is_rig
 	local user = state.current_user
-	call_method(self.loadButton, "Enable", work ~= nil)
-	call_method(self.recoverButton, "Enable", user ~= nil and state.selected_work_branch_id ~= nil)
-	call_method(self.deleteVersionButton, "Enable", work ~= nil and user ~= nil
-		and (work.author == user or state.current_role == Users.ROLE_ADMIN))
-	call_method(self.previewButton, "Enable", entry ~= nil)
-	call_method(self.versionDetailsButton, "Enable", entry ~= nil)
-	call_method(self.folderButton, "Enable", asset ~= nil)
-	call_method(self.importLiveButton, "Enable", not not has_live)
-	call_method(self.referenceLiveButton, "Enable", not not has_live)
-	call_method(self.replaceButton, "Enable", not not can_replace)
-	call_method(self.createWorkButton, "Enable", asset ~= nil and user ~= nil)
-	call_method(self.saveVersionButton, "Enable", work ~= nil and user ~= nil)
-	call_method(self.publishButton, "Enable", asset ~= nil and user ~= nil)
-	local message = read_error or (not asset and "Select a work item.")
-		or (not work and "No work versions yet.") or (is_rig and not has_live and "No Live Publish for this rig.") or ""
-	if asset and not user then
-		message = message == "" and "Log in to save or publish." or message .. " Log in to save."
+	local admin = state.current_role == Users.ROLE_ADMIN
+	local shots = state.browser_mode == "shots"
+	local base = self:base_asset()
+	local variant = shots and self:base_shot() or self:selected_variant()
+	local function enable(control, condition)
+		call_method(control, "Enable", not not condition)
 	end
-	set_text(self.actionStatus, clip(message, 44))
-	call_method(self.actionStatus, "SetTooltip", message)
+	enable(self.addTypeButton, state.project)
+	enable(self.deleteTypeButton, admin and ((shots and state.selected_episode and state.selected_episode ~= "Default") or state.selected_type))
+	enable(self.createItemButton, user and ((shots and state.selected_episode) or (not shots and state.asset_types and #state.asset_types > 0)))
+	enable(self.deleteItemButton, shots and admin and state.selected_sequence or (not shots and user and base))
+	enable(self.addVariantButton, shots and user and state.selected_sequence or (not shots and base))
+	enable(self.deleteVariantButton, user and variant)
+	enable(self.addWorkTypeButton, variant)
+	enable(self.deleteWorkTypeButton, user and state.selected_work_type)
+	enable(self.addWorkItemButton, state.selected_work_type)
+	enable(self.deleteWorkItemButton, user and state.selected_work_branch_id)
+	enable(self.loadButton, work)
+	enable(self.recoverButton, user and state.selected_work_branch_id)
+	enable(self.deleteVersionButton, work and user and (work.author == user or admin))
+	enable(self.previewButton, entry)
+	enable(self.versionDetailsButton, entry)
+	enable(self.folderButton, asset)
+	enable(self.importLiveButton, has_live)
+	enable(self.referenceLiveButton, has_live)
+	enable(self.replaceButton, has_live and is_rig)
+	enable(self.createWorkButton, asset and user)
+	enable(self.saveVersionButton, work and user)
+	enable(self.publishButton, asset and user)
+	local message = read_error
+	if not message then
+		if not state.project then message = "Create or select a project."
+		elseif not asset then message = "Select a work item."
+		elseif not user then message = "Log in to save or publish."
+		elseif not work then message = "No work versions yet. Create a workfile."
+		elseif asset.live_publish and not has_live then message = "Live file unavailable. Check the shared drive."
+		elseif is_rig and not has_live then message = "No Live Publish for this rig."
+		else message = "Saving as " .. user end
+	end
+	short_text(self.actionStatus, message, 44)
 end
 
 function FlowinatorDialog:refresh_selected_details()
-	local asset, err = self:current_item()
-	self:refresh_details(asset, err)
-end
-
-function FlowinatorDialog:refresh_details(asset, read_error)
-	set_text(self.detailsTitle, self:current_detail_title())
+	local asset = self.displayed_item
 	local entry, kind = self:selected_version_entry(asset)
 	self.preview_selection = nil
-	self:refresh_actions(asset, entry, read_error)
+	self:refresh_actions(asset, entry, self.display_error)
 	if not asset then
-		set_text(self.assetName, "No item selected")
-		set_text(self.assetMeta, "")
-		set_text(self.previewInfo, "Preview: none")
-		set_text(self.versionInfo, "Selected: none")
-		set_text(self.publishCommitInfo, "")
+		self.item_title = nil
+		local parent = self:base_shot() or self:base_asset()
+		short_text(self.assetName, parent and parent.name or self:current_empty_title(), 40)
+		short_text(self.assetMeta, parent and ("Owner: " .. (parent.owner or "")) or "", 42)
+		short_text(self.versionInfo, "", 42)
+		short_text(self.publishCommitInfo, "", 42)
 		return
 	end
 
-	if state.browser_mode == "shots" then
-		set_text(self.assetName, clip(asset.name .. (asset.work_type and (" / " .. asset.work_type) or ""), 40))
-	else
-		local context = asset.variant and (" / " .. asset.variant .. " / " .. (asset.work_type or "") .. " / " .. (asset.work_item or "")) or ""
-		set_text(self.assetName, clip(asset.name .. " (" .. asset.type .. ")" .. context, 40))
-	end
-	set_text(self.assetMeta, "Owner: " .. (asset.owner or "") .. " | Created: " .. (asset.created or ""))
+	local parts = {asset.name}
+	if asset.variant and asset.variant ~= "Default" then parts[#parts + 1] = asset.variant end
+	parts[#parts + 1] = asset.work_type
+	parts[#parts + 1] = work_item_label(asset)
+	self.item_title = table.concat(parts, " / ")
+	short_text(self.assetName, self.item_title, 41)
+	short_text(self.assetMeta, "Owner: " .. (asset.owner or "") .. "   Created: " .. (asset.created or ""), 44)
 
-	local preview_path, revision = selected_preview_source(asset, entry)
+	local path, revision = selected_preview_source(asset, entry)
 	self.preview_selection = {
-		root = state.project.root,
-		asset = asset,
-		kind = kind,
-		version = entry and entry.version,
-		path = preview_path,
-		revision = revision
+		root = state.project.root, asset = asset, kind = kind, version = entry and entry.version,
+		path = path, revision = revision
 	}
-
-	if preview_path ~= "" then
-		set_text(self.previewInfo, "Preview: available")
-	else
-		set_text(self.previewInfo, "Preview: none")
+	local selected = "-"
+	if entry then
+		selected = kind == "publish" and publish_label(entry.version) or work_label(entry.version)
 	end
-
-	if kind == "publish" and entry then
-		local live = Versions.live_publish_entry(asset)
-		set_text(self.versionInfo, string.format("Selected Publish: P%03d | Latest Publish: %s | Live: %s", entry.version or 0, publish_label(Versions.latest_publish_version(asset)), live and publish_label(live.version or 0) or "-"))
-		set_text(self.publishCommitInfo, clip(entry.comment or "", 40))
-	elseif entry then
-		set_text(self.versionInfo, string.format("Selected Work: V%04d | Latest Work: %s", entry.version or 0, work_label(asset.latest_version or 0)))
-		set_text(self.publishCommitInfo, clip(entry.comment or "", 40))
-	else
-		local live = Versions.live_publish_entry(asset)
-		set_text(self.versionInfo, string.format("Latest Work: %s | Latest Publish: %s | Live: %s", work_label(asset.latest_version or 0), publish_label(Versions.latest_publish_version(asset)), live and publish_label(live.version or 0) or "-"))
-		set_text(self.publishCommitInfo, "")
-	end
+	local latest = kind == "publish" and publish_label(Versions.latest_publish_version(asset)) or work_label(asset.latest_version)
+	local preview = path ~= "" and "Preview available" or "No preview"
+	short_text(self.versionInfo, selected .. "   Latest " .. latest .. "   " .. preview, 44)
+	short_text(self.publishCommitInfo, entry and entry.comment ~= "" and entry.comment or "No commit notes", 44)
 end
 
 function FlowinatorDialog:refresh()
@@ -3082,7 +2754,7 @@ function FlowinatorDialog:refresh()
 	self:refresh_assets()
 end
 
-function UI.show(moho)
+function UI.show(moho, version)
 	if not LM or not LM.GUI then
 		print("Flowinator requires Moho's LM.GUI runtime.")
 		return
@@ -3091,7 +2763,7 @@ function UI.show(moho)
 		alert("Flowinator is already open.")
 		return
 	end
-	local dialog = FlowinatorDialog:new(moho)
+	local dialog = FlowinatorDialog:new(moho, version or "0.9.5-dev")
 	UI.dialog = dialog
 	dialog:DoModeless()
 end

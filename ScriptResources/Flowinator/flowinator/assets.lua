@@ -107,7 +107,7 @@ function Assets.add_type(root, type_name)
 	if not type_name or type_name == "" then
 		return false, "Type Name is required."
 	end
-	local data, err = Assets.load_custom_types(root)
+	local data, err, _, text = Assets.load_custom_types(root)
 	if err then return false, err end
 	data.types = data.types or {}
 	data.deleted_defaults = data.deleted_defaults or {}
@@ -129,11 +129,11 @@ function Assets.add_type(root, type_name)
 	if not restored_default then
 		table.insert(data.types, type_name)
 	end
-	return Assets.save_custom_types(root, data)
+	return Metadata.write_snapshot(asset_types_path(root), data, text or false)
 end
 
-function Assets.types(root, assets)
-	local custom = Assets.load_custom_types(root)
+function Assets.types(root, assets, custom)
+	custom = custom or Assets.load_custom_types(root)
 	local deleted_defaults = {}
 	for _, type_name in ipairs(custom.deleted_defaults or {}) do
 		deleted_defaults[type_name] = true
@@ -522,7 +522,7 @@ local function ensure_migrated(root)
 	end)
 end
 
-function Assets.load(root)
+local function read_collection(root, browsing)
 	local ok, err = ensure_migrated(root)
 	local data = {assets = {}}
 	if not ok then return data, err end
@@ -537,7 +537,14 @@ function Assets.load(root)
 			local index, index_error = Metadata.read(type_index_path(root, asset_type), {assets = {}})
 			err = err or index_error
 			for _, entry in ipairs(index.assets or {}) do
-				local asset, manifest_error = read_asset(root, entry)
+				entry.type = entry.type or asset_type
+				local asset, manifest_error
+				if browsing and entry.id and entry.name then
+					entry._manifest_text = nil
+					asset = entry
+				else
+					asset, manifest_error = read_asset(root, entry)
+				end
 				if asset then
 					table.insert(data.assets, asset)
 				else
@@ -546,8 +553,20 @@ function Assets.load(root)
 			end
 		end
 	end
+	return data, err, custom
+end
+
+function Assets.load(root)
+	local data, err = read_collection(root, false)
 	return data, err
 end
+
+function Assets.browse(root)
+	local data, err, custom = read_collection(root, true)
+	return data.assets, err, Assets.types(root, data.assets, custom or {})
+end
+
+Assets.open_entry = read_asset
 
 function Assets.save(root, data)
 	for _, asset in ipairs((data and data.assets) or {}) do
@@ -631,16 +650,20 @@ end
 
 function Assets.delete_type(root, type_name, session)
 	if not type_name or type_name == "" then return false, "Select an asset type first." end
-	local removed = 0
-	local index, err = Metadata.read(type_index_path(root, type_name), {assets = {}})
+	local folders = {}
+	local index, err, missing = Metadata.read(type_index_path(root, type_name), {assets = {}})
 	if err then return false, err end
-	local custom, custom_error = Assets.load_custom_types(root)
+	local custom, custom_error, _, text = Assets.load_custom_types(root)
 	if custom_error then return false, custom_error end
+	-- Validate the whole type before moving the first work folder.
 	for _, entry in ipairs(index.assets or {}) do
-		local asset = read_asset(root, entry)
-		if asset then Recycle.move(root, asset_base_folder(root, asset), session); removed = removed + 1 end
+		entry.type = entry.type or type_name
+		if entry.type ~= type_name then return false, "Conflicting asset type in index: " .. type_name end
+		local asset, read_error = read_asset(root, entry)
+		if not asset then return false, read_error end
+		if asset.type ~= type_name then return false, "Conflicting asset type: " .. asset.name end
+		folders[#folders + 1] = asset_base_folder(root, asset)
 	end
-	Recycle.move(root, Paths.join(metadata_root(root), Assets.type_dir(type_name)), session)
 	local kept = {}
 	for _, name in ipairs(custom.types or {}) do if name ~= type_name then table.insert(kept, name) end end
 	custom.types = kept
@@ -650,9 +673,12 @@ function Assets.delete_type(root, type_name, session)
 		for _, name in ipairs(custom.deleted_defaults) do if name == type_name then exists = true end end
 		if not exists then table.insert(custom.deleted_defaults, type_name) end
 	end
-	local saved, save_error = Assets.save_custom_types(root, custom)
+	local metadata = Paths.join(metadata_root(root), Assets.type_dir(type_name))
+	local saved, save_error = Recycle.with_metadata(root, folders, metadata, session, function()
+		return Metadata.write_snapshot(asset_types_path(root), custom, text or false)
+	end, not missing)
 	if not saved then return false, save_error end
-	return true, removed
+	return true, #folders
 end
 
 return Assets

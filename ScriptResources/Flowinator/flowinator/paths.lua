@@ -315,23 +315,37 @@ function Paths.write_empty_file(path)
 end
 
 function Paths.remove_dir(path)
-	if not path or path == "" then
-		return false
-	end
+	if not Paths.is_absolute(path) or path:find("%z") or not path:match("[/\\]99_Flowinator_Recycle$") then return false end
+	local ok
 	if sep == "\\" then
-		os.execute('rmdir /s /q "' .. path .. '" >nul 2>nul')
+		local script = "$ErrorActionPreference='Stop';$p=" .. Paths.ps_string(path)
+			.. ";if(Test-Path -LiteralPath $p){$item=Get-Item -Force -LiteralPath $p;"
+			.. "if(-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){exit 1};"
+			.. "Remove-Item -LiteralPath $item.FullName -Recurse -Force}"
+		ok = os.execute(Paths.powershell(script) .. " >nul 2>nul")
 	else
-		os.execute('rm -rf "' .. path .. '" >/dev/null 2>/dev/null')
+		ok = os.execute("rm -rf " .. Paths.shell_quote(path) .. " >/dev/null 2>&1")
 	end
+	if ok then known_directories = {} end
+	return ok
+end
+
+function Paths.open_path(path)
+	if not path or path == "" or path:find("[%z\r\n]") then return false, "Invalid path." end
+	local ok
+	if sep == "\\" and not path:find("[%%!\"]") then
+		ok = os.execute('start "" "' .. path .. '"')
+	elseif sep == "\\" then
+		local script = "$ErrorActionPreference='Stop';Invoke-Item -LiteralPath " .. Paths.ps_string(path)
+		ok = os.execute(Paths.powershell(script) .. " >nul 2>nul")
+	else
+		local quoted = Paths.shell_quote(path)
+		ok = os.execute("open " .. quoted .. " >/dev/null 2>&1 || xdg-open " .. quoted .. " >/dev/null 2>&1")
+	end
+	if not ok then return false, "Could not open " .. path end
 	return true
 end
 
-function Paths.open_folder(path)
-	if sep == "\\" then
-		os.execute('start "" "' .. path .. '"')
-	elseif sep == "/" then
-		os.execute('open "' .. path .. '" >/dev/null 2>/dev/null || xdg-open "' .. path .. '" >/dev/null 2>/dev/null')
-	end
-end
+Paths.open_folder = Paths.open_path
 
 return Paths

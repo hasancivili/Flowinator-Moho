@@ -128,16 +128,23 @@ local function local_state_path()
 	return Paths.join(base, "Flowinator", "flowinator_state.json")
 end
 
-function Project.remember(root)
+function Project.remember(root, project)
 	if not root or root == "" then
 		return false
 	end
-	local state = Metadata.read(local_state_path(), {recent_projects = {}})
+	local state, err, _, text = Metadata.read(local_state_path(), {recent_projects = {}})
+	if err then return false, err end
 	state.recent_projects = state.recent_projects or {}
+	local labels = state.project_labels or {}
+	local label = project and project.name or labels[root] or root
+	if project and project.code and project.code ~= "" then label = label .. " [" .. project.code .. "]" end
+	if state.last_project == root and labels[root] == label then return true end
 	local recent = {root}
+	local kept_labels = {[root] = label}
 	for _, item in ipairs(state.recent_projects) do
 		if item ~= root then
 			table.insert(recent, item)
+			kept_labels[item] = labels[item]
 		end
 		if #recent >= 12 then
 			break
@@ -145,8 +152,9 @@ function Project.remember(root)
 	end
 	state.last_project = root
 	state.recent_projects = recent
+	state.project_labels = kept_labels
 	state.updated = os.date("%Y-%m-%d %H:%M:%S")
-	return Metadata.write(local_state_path(), state)
+	return Metadata.write_snapshot(local_state_path(), state, text or false)
 end
 
 function Project.local_state()
@@ -160,7 +168,7 @@ function Project.open_last()
 		table.insert(candidates, state.last_project)
 	end
 	for _, root in ipairs(state.recent_projects or {}) do
-		table.insert(candidates, root)
+		if root ~= state.last_project then table.insert(candidates, root) end
 	end
 	for _, root in ipairs(candidates) do
 		local project = Project.open(root)

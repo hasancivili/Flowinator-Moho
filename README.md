@@ -89,13 +89,22 @@ When a new production project is created, Flowinator creates a local project str
 
 ## Basic Workflow
 
-1. Create or select a project.
+1. Create a project or use `Select Project` to choose the folder containing `00_Pipeline`. On another workstation, select that same shared folder using its local drive or mount. The project file is `00_Pipeline/Metadata/project.json`.
 2. Log in with a local project user.
 3. Create asset or shot data.
 4. Create a workfile.
 5. Save new numbered versions during production.
 6. Publish when a version is ready for downstream use.
 7. Use `Import Live` or `Reference Live` to bring the latest published version into another scene.
+
+## Browsing a shared project
+
+- **Info** shows the project path and notes. **Settings** opens the project and user controls.
+- In **Assets**, select a type and use **Find** to filter names within it. In **Shots**, choose an episode and sequence to filter shot names. **Clear** shows the whole list again. Each view remembers its own selection and filter while switching between them.
+- The **Work Item** column shows the suffix or **Default**. **Version Details** includes the full file path and commit notes.
+- Use **Refresh** to see changes from another workstation. Flowinator reads the indexes for browsing and opens individual manifests on demand. Saving a version reloads the selected work item's history under its write lock.
+- If a numbered scene is on disk but missing from the list, check that the shared folder is in sync. Select the corresponding work item and use **Recover Workfiles** to add matching versions from that folder. Recovery preserves existing entries and cannot rebuild publish history.
+- Each **Delete** button applies to its own column. In **Shots**, deleting a **Sequence** moves all its shots to Flowinator Recycle, including filtered-out shots. Use the **Shot** column to remove just one.
 
 ## Development
 
@@ -107,6 +116,8 @@ Flowinator is written in Lua for Moho's scripting environment. The code is kept 
 - `assets.lua` - asset metadata and hierarchy
 - `shots.lua` - shot metadata and hierarchy
 - `versions.lua` - workfile, publish, Live Publish, preview, load/import logic
+- `character_replacement.lua` - character replacement using a published rig
+- `recycle.lua` - moving workfiles and metadata to Flowinator Recycle
 - `metadata.lua` - JSON file read/write helpers
 - `paths.lua` - path and file helpers
 - `json.lua` - local JSON encoder/decoder

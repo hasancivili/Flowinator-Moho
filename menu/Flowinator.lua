@@ -13,7 +13,7 @@ local function script_dir()
 end
 
 local MENU_DIR = script_dir()
-local RESOURCE_DIR = MENU_DIR:gsub("([/\\])Menu[/\\]$", "%1ScriptResources%1Flowinator%1")
+local RESOURCE_DIR = MENU_DIR:gsub("([/\\])[Mm]enu[/\\]$", "%1ScriptResources%1Flowinator%1")
 if RESOURCE_DIR == MENU_DIR then
 	RESOURCE_DIR = MENU_DIR .. "ScriptResources/Flowinator/"
 end
@@ -28,7 +28,7 @@ local function reload_flowinator_modules()
 	if launcher_ui and current_ui == launcher_ui then return launcher_ui end
 	-- Moho can reload this menu script while leaving require's cache intact.
 	local modules = {"project", "users", "assets", "shots", "versions", "metadata", "json", "paths",
-		"character_replacement", "ui"}
+		"recycle", "character_replacement", "ui"}
 	for _, name in ipairs(modules) do
 		package.loaded[name] = nil
 	end
@@ -41,7 +41,7 @@ function Flowinator:Name()
 end
 
 function Flowinator:Version()
-	return "0.9.4"
+	return "0.9.5-dev"
 end
 
 function Flowinator:Description()
@@ -58,5 +58,5 @@ end
 
 function Flowinator:Run(moho)
 	local UI = reload_flowinator_modules()
-	UI.show(moho)
+	UI.show(moho, self:Version())
 end

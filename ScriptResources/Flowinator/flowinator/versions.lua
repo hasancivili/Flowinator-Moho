@@ -81,16 +81,6 @@ local function update_item(root, item)
 	return Assets.update(root, item)
 end
 
-local function preview_name(asset, kind, version)
-	if asset and asset.kind == "shot" and asset.work_type then
-		return string.format("%s_%s_V%03d_preview.png", branch_name_parts(asset), kind, version)
-	end
-	if asset and asset.work_type and asset.work_item then
-		return string.format("%s_%s_V%03d_preview.png", branch_name_parts(asset), kind, version)
-	end
-	return string.format("%s_%s_V%03d_preview.png", asset.safe_name or Paths.safe_name(asset.name), kind, version)
-end
-
 local function resize_preview(src, dst)
 	if package.config:sub(1, 1) == "\\" then
 		local script = table.concat({
@@ -120,7 +110,7 @@ local function resize_preview(src, dst)
 	else
 		return false
 	end
-	return Paths.exists(dst) and Paths.file_size(dst) > 0
+	return Paths.file_size(dst) > 0
 end
 
 local function save_current_document_as(moho, path)
@@ -145,10 +135,12 @@ local function render_preview(root, asset, moho, kind, version)
 	end
 	local folder = Paths.join(root, "00_Pipeline", "Metadata", "Previews", Paths.relative(root, item_folder(root, asset)))
 	Paths.mkdir(folder)
-	local name = preview_name(asset, kind or "work", version or 0)
-	local path = Paths.temp_sibling(Paths.join(folder, (name:gsub("%.png$", "")))) .. ".png"
-	local full = Paths.temp_sibling(path) .. ".png"
-	local thumbnail = Paths.temp_sibling(path) .. ".png"
+	-- The parent already identifies the work item. Keep temporary names
+	-- short enough for deeply nested project roots on Windows.
+	local key = string.format("%s_%04d_%d_%09d", kind or "work", version or 0, os.time(), math.random(1, 999999999))
+	local path = Paths.join(folder, key .. ".png")
+	local full = Paths.join(folder, key .. "_full.png")
+	local thumbnail = Paths.join(folder, key .. "_thumb.png")
 	local ok = pcall(function() moho:FileRender((full:gsub("\\", "/"))) end)
 	local installed
 	if ok and Paths.file_size(full) > 0 then
@@ -451,6 +443,19 @@ function Versions.delete_workfile(root, asset, version, session)
 				local moved, destination = Recycle.move(root, source, session)
 				if not moved then return nil, "Could not move workfile to Flowinator Recycle: " .. source end
 				table.remove(current.workfiles, index)
+				local shared_preview = false
+				if entry.preview_path and entry.preview_path ~= "" then
+					local fallback = ""
+					for _, entries in ipairs({current.publishes or {}, current.workfiles}) do
+						for _, other in ipairs(entries) do
+							if other.preview_path and other.preview_path ~= "" then
+								fallback = other.preview_path
+								if fallback == entry.preview_path then shared_preview = true end
+							end
+						end
+					end
+					if current.preview_path == entry.preview_path and not shared_preview then current.preview_path = fallback end
+				end
 				local latest = Versions.latest(current)
 				current.latest_version = latest and latest.version or 0
 				current.version_counter = math.max(current.version_counter or 0, version or 0)
@@ -460,7 +465,7 @@ function Versions.delete_workfile(root, asset, version, session)
 					return nil, "Could not update the work version list. " .. (err or "")
 						.. "\nWorkfile location: " .. (restored and source or destination)
 				end
-				if entry.preview_path and entry.preview_path ~= "" then
+				if not shared_preview and entry.preview_path and entry.preview_path ~= "" then
 					local preview = disk_path(root, entry.preview_path)
 					if Paths.exists(preview) and not Recycle.move(root, preview, session) then
 						return true, "Workfile moved. Could not move its preview: " .. preview
@@ -477,71 +482,49 @@ function Versions.live_publish_entry(asset)
 	return asset and asset.live_publish or nil
 end
 
+local function version_path(entry, root)
+	if not entry or not entry.path or entry.path == "" then return nil, "Select a version first." end
+	local path = root and disk_path(root, entry.path) or entry.path
+	if not path:lower():match("%.moho$") or Paths.file_size(path) == 0 then
+		return nil, "This Moho file is missing, empty or inaccessible: " .. path
+	end
+	return path
+end
+
+local function import_version(entry, moho, root, mode)
+	if not moho or not moho.FileImport then return false, "Import is unavailable." end
+	local path, err = version_path(entry, root)
+	if not path then return false, err end
+	local ok, result = pcall(function() return moho:FileImport(path, mode) end)
+	if not ok then return false, tostring(result) end
+	if result == false then return false, "Moho could not import " .. path end
+	return true
+end
+
 function Versions.import_live_publish(asset, moho, root)
-	local live = Versions.live_publish_entry(asset)
-	if not live or not live.path or live.path == "" then
-		return false, "This asset has no Live Publish."
-	end
-	if moho and moho.FileImport then
-		local path = root and disk_path(root, live.path) or live.path
-		local ok, err = pcall(function() moho:FileImport(path, 0) end)
-		return ok, err
-	end
-	return false, "Could not import Live Publish."
+	return import_version(Versions.live_publish_entry(asset), moho, root, 0)
 end
 
 function Versions.reference_live_publish(asset, moho, root)
-	local live = Versions.live_publish_entry(asset)
-	if not live or not live.path or live.path == "" then
-		return false, "This asset has no Live Publish."
-	end
-	if moho and moho.FileImport then
-		local path = root and disk_path(root, live.path) or live.path
-		local ok, err = pcall(function() moho:FileImport(path, 1) end)
-		return ok, err
-	end
-	return false, "Could not reference Live Publish."
+	return import_version(Versions.live_publish_entry(asset), moho, root, 1)
 end
 
 function Versions.import_publish(asset, version, moho, root)
-	local publish = Versions.publish_entry(asset, version)
-	if not publish then
-		return false, "This asset has not been published."
-	end
-	if publish.path and moho and moho.FileImport then
-		local path = root and disk_path(root, publish.path) or publish.path
-		local ok, err = pcall(function() moho:FileImport(path, 0) end)
-		return ok, err
-	end
-	return false, "Could not import the selected publish."
+	return import_version(Versions.publish_entry(asset, version), moho, root, 0)
+end
+
+local function open_version(entry, root)
+	local path, err = version_path(entry, root)
+	if not path then return false, err end
+	return Paths.open_path(path)
 end
 
 function Versions.load_workfile(asset, version, root)
-	local workfile = Versions.workfile(asset, version)
-	if workfile and workfile.path then
-		local path = root and disk_path(root, workfile.path) or workfile.path
-		if package.config:sub(1, 1) == "\\" then
-			os.execute('start "" "' .. path .. '"')
-		else
-			os.execute('open "' .. path .. '" >/dev/null 2>/dev/null || xdg-open "' .. path .. '" >/dev/null 2>/dev/null')
-		end
-		return true
-	end
-	return false
+	return open_version(Versions.workfile(asset, version), root)
 end
 
 function Versions.load_publish(asset, version, root)
-	local publish = Versions.publish_entry(asset, version)
-	if publish and publish.path then
-		local path = root and disk_path(root, publish.path) or publish.path
-		if package.config:sub(1, 1) == "\\" then
-			os.execute('start "" "' .. path .. '"')
-		else
-			os.execute('open "' .. path .. '" >/dev/null 2>/dev/null || xdg-open "' .. path .. '" >/dev/null 2>/dev/null')
-		end
-		return true
-	end
-	return false
+	return open_version(Versions.publish_entry(asset, version), root)
 end
 
 function Versions.open_latest(asset)
